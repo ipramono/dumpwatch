@@ -74,39 +74,52 @@ class Event:
 
 # ---------------------------------------------------------------- video input
 class BrokenFrames:
-    """Spots a picture the decoder could only half rebuild after lost Wi-Fi packets: a big part of
-    it turns flat (white or gray) all at once, and can stay so for minutes. Such a picture once looked
-    like a large object in the zone. The picture is cut into blocks; it is broken when many blocks
-    that had detail in the last good frame are suddenly flat. Sky, night and fog are flat in both."""
-    BLOCK_STD = 2.0        # a block flatter than this (0-255 gray) has no detail
-    MAX_NEW_FLAT = 0.2     # broken when more than this share of blocks lost all detail
+    """Spots a picture the decoder could only partly rebuild after lost Wi-Fi packets. The broken
+    part turns flat white/gray or fills with a repeating gray pattern, and can stay so for minutes;
+    DumpWatch twice took that for a large object in the zone (2026-12-04). The picture is cut into
+    8x8 blocks and compared with the last good one: a block is broken when it had detail and now
+    has none, or its shapes no longer match (correlation < 0.2). Blocks that got much darker are
+    never counted (lights off, dusk); brightness changes keep the shapes, so sun, clouds, night
+    mode and the floodlight pass. Garbage is always light, never darker."""
+    FLAT, DETAIL = 2.0, 5.0    # block std (0-255 gray): below FLAT no detail, from DETAIL clear detail
+    MATCH = 0.2                # shapes still match above this correlation
+    MAX_BAD = 0.2              # broken when more than this share of blocks is broken (seen: 0.27-0.32)
 
     def __init__(self):
-        self.flat = None
+        self.ref = None
 
     @staticmethod
-    def _flat(frame):
+    def _blocks(frame):
         g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (192, 72), interpolation=cv2.INTER_AREA)
-        return g.reshape(9, 8, 24, 8).std(axis=(1, 3)) < BrokenFrames.BLOCK_STD
+        return g.astype(np.float32).reshape(9, 8, 24, 8).transpose(0, 2, 1, 3).reshape(9, 24, 64)
+
+    @classmethod
+    def bad_share(cls, a, b):
+        sa, sb, ma, mb = a.std(-1), b.std(-1), a.mean(-1), b.mean(-1)
+        corr = ((a - ma[..., None]) * (b - mb[..., None])).mean(-1) / (sa * sb + 1e-6)
+        lost = (sa < cls.FLAT) | ((sa >= cls.DETAIL) & (corr < cls.MATCH))
+        return float(((sb >= cls.DETAIL) & lost & (ma > 0.6 * mb)).mean())
 
     def broken(self, frame):
-        flat = self._flat(frame)
-        if self.flat is not None and (flat & ~self.flat).mean() > self.MAX_NEW_FLAT:
+        cur = self._blocks(frame)
+        if self.ref is not None and self.bad_share(cur, self.ref) > self.MAX_BAD:
             return True
-        self.flat = flat
+        self.ref = cur
         return False
 
     def accept_next(self):
-        self.flat = None
+        self.ref = None
 
 
 class Source:
     """Reads a camera (RTSP/USB) in a background thread, or a video file frame by frame.
-    Live: the first seconds after (re)connecting are skipped, and so are broken frames. A picture
-    broken for BROKEN_RECONNECT_S makes it reconnect, which brings a clean picture; if it still looks
-    broken right after that, the change is real (e.g. a bright light) and is accepted."""
+    Live: the first seconds after each (re)connect are skipped, and so are broken frames. While the
+    picture stays broken it reconnects (a new connection starts with a complete picture). Only if no
+    good picture comes for GIVE_UP_S is the changed picture taken as the new normal (e.g. the camera
+    was knocked), so a wrong reference can never stick."""
     SKIP_AFTER_CONNECT_S = 3.0
     BROKEN_RECONNECT_S = 5.0
+    GIVE_UP_S = 90.0
 
     def __init__(self, src, fps: float):
         self.src = int(src) if str(src).isdigit() else str(src)
@@ -123,7 +136,7 @@ class Source:
             self._stamp = 0.0
             self._lock = threading.Lock()
             self._check = BrokenFrames()
-            self._retried = False
+            self._bad_since = None
             threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -138,7 +151,7 @@ class Source:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             log.info("Camera connected")
             backoff = 2
-            connected, skipped, last_note, bad_since = time.time(), 0, 0.0, None
+            connected, skipped, last_note = time.time(), 0, 0.0
             while True:
                 ok, frame = cap.read()
                 if not ok:
@@ -149,20 +162,19 @@ class Source:
                     continue
                 if self._check.broken(frame):
                     skipped += 1
-                    bad_since = bad_since or now
+                    self._bad_since = self._bad_since or now
                     if now - last_note > 60:
                         log.warning("Skipped %d broken video frame(s) (weak Wi-Fi?)", skipped)
                         skipped, last_note = 0, now
-                    if now - bad_since < self.BROKEN_RECONNECT_S:
+                    if now - self._bad_since < self.GIVE_UP_S:
+                        if now - max(self._bad_since, connected + self.SKIP_AFTER_CONNECT_S) >= self.BROKEN_RECONNECT_S:
+                            log.warning("Picture broken, reconnecting for a clean one")
+                            break
                         continue
-                    if not self._retried:
-                        log.warning("Picture broken for %ds, reconnecting for a clean one", self.BROKEN_RECONNECT_S)
-                        self._retried = True
-                        break
-                    log.info("Picture still changed after reconnecting: accepting it as real")
+                    log.warning("No clean picture for %ds: taking the changed picture as normal", self.GIVE_UP_S)
                     self._check.accept_next()
                     self._check.broken(frame)
-                bad_since, self._retried = None, False
+                self._bad_since = None
                 with self._lock:
                     self._frame, self._stamp = frame, now
             cap.release()
