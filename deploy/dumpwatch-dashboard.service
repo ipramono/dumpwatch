@@ -1,0 +1,20 @@
+# DumpWatch dashboard as a systemd service. Installed by deploy/dashboard-install.sh.
+# Listens on 127.0.0.1:8090 only; Cloudflare Tunnel (cloudflared service) publishes it.
+#   sudo systemctl restart dumpwatch-dashboard
+#   journalctl -u dumpwatch-dashboard -f
+[Unit]
+Description=DumpWatch dashboard (web page)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/.venv/bin/python -m dashboard.app
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

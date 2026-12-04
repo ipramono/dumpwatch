@@ -1,0 +1,21 @@
+# DumpWatch as a systemd service. Installed by deploy/install.sh (fills in @USER@ and @DIR@).
+#   sudo systemctl start|stop|restart|status dumpwatch
+#   journalctl -u dumpwatch -f        # live log
+[Unit]
+Description=DumpWatch illegal dumping detector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/.venv/bin/python @DIR@/dumpwatch.py
+Environment=PYTHONUNBUFFERED=1
+# Restart forever, 15 s apart (no start limit): an unattended PC must recover by itself once
+# the camera or network is back. A crash loop still shows up: healthchecks.io pings stop.
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Change history · DumpWatch{% endblock %}
+{% block body %}
+<section class="card">
+  <h2>Change history</h2>
+  <ul id="history" class="history"><li class="muted">Loading…</li></ul>
+  <div id="progress" class="progress" hidden></div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('changes.js') }}"></script>{% endblock %}

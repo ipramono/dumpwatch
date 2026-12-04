@@ -1,0 +1,31 @@
+events/
+zone.json
+zone_snapshot.jpg
+*.pt
+dumpwatch.log
+__pycache__/
+.venv/
+wyze-bridge.env
+anthropic.env
+ai-eval/
+wyze-events/
+dumpster.json
+dumpster_ref_*.png
+*.bak
+models-unused/
+# secrets and per-machine settings (config.example.yaml is the template)
+config.yaml
+config.yaml.bak*
+# setup results and old-camera leftovers (the PC owns the real ones)
+setup-backups/
+*.wyze.*
+*_openvino_model/
+.DS_Store
+# dashboard: per-PC state
+.cache/
+dashboard_changes.jsonl
+runs/
+
+# site-specific details (building, network, people): never in git
+CLAUDE.local.md
+*.local.md

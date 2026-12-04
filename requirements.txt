@@ -1,0 +1,12 @@
+ultralytics>=8.3
+opencv-python
+numpy
+pyyaml
+requests
+openvino>=2024.0   # runs YOLO ~2.5x faster on a CPU (detection.openvino)
+imageio-ffmpeg   # bundled ffmpeg for small H.264 clips
+python-kasa   # only if you use a Kasa/Tapo smart plug
+flask>=3.0   # dashboard (dashboard/app.py)
+waitress   # dashboard web server
+pyjwt[crypto]   # dashboard: checks Cloudflare Access sign-in tokens
+segno           # QR code on the dashboard (alerts sign-up)

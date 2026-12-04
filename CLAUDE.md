@@ -1,0 +1,97 @@
+# DumpWatch: illegal dumping detector
+
+Watches a Reolink Elite Floodlight WiFi camera pointed at an apartment building's dumpster. When someone leaves an
+item next to the dumpster, it sends a phone alert (ntfy), plays a siren/voice warning, turns on
+a floodlight, and saves a snapshot plus a video clip as evidence.
+
+## Setup
+- Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4608x1728 H.265,
+  RTSP + HTTPS on; HTTP, RTMP, ONVIF, FTP off). Its own floodlight and siren can be driven via
+  its local HTTPS API (not built; owner chose alerts only). Replaces the Wyze Cam v3 as the source.
+- Site-specific details (building, domain, Wi-Fi, IPs, PC login, team) are in CLAUDE.local.md, which is
+  not in git. Placeholders used here: <DOMAIN>, <PC_HOST> (user@host of the PC), <PC_USER>, <CAMERA_IP>.
+- Production: the PC is at the building on Wi-Fi only. The camera's IP may not be reserved in the
+  router: if it changes, DumpWatch sends "camera offline"; find the camera's MAC from the PC
+  (`ip neigh`) and update config.yaml. Changing the PC's Wi-Fi profile needs sudo.
+- Team: an owner and a co-owner (docs/co-owner-setup.md). Both log in to the PC as <PC_USER> via
+  Tailscale SSH. Shared decisions are kept in a SageOx team.
+- The Wyze Cam v3 and Wyze Floodlight Pro are assumed unused from 2026-12-01 (owner undecided).
+  The Floodlight Pro has no RTSP and no local API.
+
+## Files
+- dumpwatch.py: main program (camera input, YOLO detection, dumping logic, recording)
+- alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
+- dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
+  (status + live photo, events with clips and Real/False labels, Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
+  one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
+  when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
+  adjust either, draw by hand, or keep; one Save for both; model unloaded after 10 min idle; "Get alerts on your phone" card (ntfy:
+  Android Subscribe link, iPhone copy topic, computer QR to open the page on a phone): shows the topic to signed-in people only; when
+  someone leaves, change alarms.push.topic and everyone re-subscribes from the card; change history on a separate /changes page, linked at the bottom; no Undo). Service `dumpwatch-dashboard` on 127.0.0.1:8090; Cloudflare Tunnel
+  (cloudflared) publishes it at watch.<DOMAIN> behind Cloudflare Access (email one-time code); app.py also
+  checks Access's signed token (config dashboard.access_team_domain / access_aud / emails). No roles: everyone on the
+  list can do everything. Changes are backed up to setup-backups/ (20 newest kept; restore by hand with setup_web.restore if ever needed) and logged in dashboard_changes.jsonl.
+  Local test: python -m dashboard.app --dev-user me --data <copy of the PC's files>
+- setup_sam.py: --setup-dumpster: one click -> SAM 2.1 outlines the dumpster, then proposes the zone
+  (ground around it). SAM runs only during setup.
+- config.yaml: all settings, NOT in git (holds the camera password, ntfy topics, healthchecks URL);
+  config.example.yaml is the same with placeholders. The real config.yaml lives on the PC (~/dumpwatch)
+  and the owner's Mac; after changing config.example.yaml, make the same change in both real copies; zone.json (--setup-zone or --setup-dumpster) overrides zone.polygon;
+  dumpster.json + dumpster_ref_<day|night>.png hold the dumpster outline and its look
+
+## How detection works
+1. The zone plus a margin is cropped from the frame and zoomed, so a far dumpster still has enough pixels.
+2. YOLO (yolo11s, predict mode, not track; run by OpenVINO when detection.openvino, ~310 ms/frame on
+   the PC vs ~800 with PyTorch) finds people and vehicles. Their boxes are masked
+   and stay masked for 2 s after the AI loses them.
+3. `Fixtures`: non-person detections that stay put (dumpster or bins misread as "truck", parked
+   cars) count as scenery. When a long-parked vehicle leaves, its spot is reset in the background.
+4. Colour difference against a learned background, kept per pixel. A new region that stays still
+   for persist_seconds and is at least min_object_size of the zone area means dumping.
+   persist_seconds=5 (was 8; the owner mainly wants furniture/mattresses caught, quickly).
+6. Phone: the alert (snapshot) goes out at once; a few seconds later a quick clip of the seconds
+   before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
+   measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
+   No reliable Reolink app deep link exists; push.live_view_url is optional.
+5. The background adapts slowly to daylight only when nobody is around. A large sudden change
+   means a lighting change, and the background is reset.
+
+## Status (prototype, not tuned)
+- Tested only on one 20 s recording of a real incident (person leaves a red chair by the dumpster).
+  It detected the chair about 5 s after the drop, with persist_seconds=5.
+- The Fixtures filter was just added and is untested.
+- Not yet tested: detection on the live Reolink stream (it opens fine, also from the PC), ntfy, Kasa/webhook,
+  night video, rain, residents using the dumpster normally.
+- The owner wants to settle the design and setup before tuning the AI further.
+
+## Next steps
+1. Create a venv, `pip install -r requirements.txt`, then confirm the RTSP stream opens.
+2. `python dumpwatch.py --setup-zone`, then `--show` live, and test with a box placed in the zone.
+3. `--test-alarms` (set the ntfy topic first).
+4. Auto-start on login (launchd), set "prevent sleep", and set up remote access before moving to the building.
+
+## Deploy (Ubuntu PC)
+- deploy/dashboard-install.sh [TUNNEL_TOKEN] (sudo, on the PC): dashboard service + cloudflared (+ tunnel)
+- deploy/push.sh [user@host] (default $DUMPWATCH_HOST): rsync the program (not events, logs, .venv, SAM model, nor the zone/dumpster
+  files: the PC owns those) to ~/dumpwatch
+- deploy/remote-setup.sh [dumpster|zone] [user@host] (default $DUMPWATCH_HOST): setup from the Mac while the PC runs. SSH tunnel through the PC to
+  the camera (RTSP 554 -> 18554, HTTPS 443 -> 18443), runs --setup-* on the Mac, copies results to the PC
+  (old ones in setup-backups/), restarts the service (sudo password). Tested over a phone hotspot.
+- deploy/install.sh (on the PC): uv Python 3.12 venv, CPU PyTorch, self-checks, systemd service
+  `dumpwatch` (enabled, not started), sleep disabled. Logs: journalctl -u dumpwatch -f
+- deploy/sudo-rule.sh (run once with sudo): <PC_USER> may `sudo systemctl restart|start|stop dumpwatch` without
+  a password (/etc/sudoers.d/dumpwatch); other sudo still asks
+- deploy/wifi-check.py [--minutes 30]: on the PC; pauses DumpWatch, measures camera video (fps, freezes,
+  reconnects, decode errors), pings camera/router/internet, PC + camera Wi-Fi signal, upload (phone summary)
+- health.ping_url (healthchecks.io) = dead-man's switch for the PC itself; startup_notice on each start
+- PC = Getorli GT101 mini PC (Ryzen 5 3500U, 8 GB, no NVIDIA), Ubuntu 26.04.1, reached over Tailscale (<PC_HOST>).
+  Its BIOS only boots \EFI\Microsoft\Boot\bootmgfw.efi: Ubuntu's shim/grub/mm are copied there, and
+  deploy/efi-boot-hook.sh (run once with sudo) re-copies them after every apt run. "RDRAND is not reliable" at boot is harmless.
+- Never run DumpWatch on the Mac and the PC at once (double alerts, both answer phone buttons)
+
+## Commands
+python dumpwatch.py --setup-zone | --setup-dumpster | --show | --test-alarms
+python dumpwatch.py --source clip.mp4 --debug-video out.mp4   # offline test, alarms off
+python tests/check_dumpster.py   # dumpster in-place/moved/missing logic on made-up pictures
+python tests/check_zone_follow.py   # real watch loop on a made-up video: dumpster moved/left/returned, zone follows
+python tests/check_media.py   # clip/snapshot/phone-photo checks at full camera size; run after media changes

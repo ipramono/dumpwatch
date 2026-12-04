@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Fix the dumpster & zone · DumpWatch{% endblock %}
+{% block body %}
+<section class="card" id="fix">
+  <h2>Fix the dumpster &amp; zone</h2>
+  <p id="help"><b>Tap once on the dumpster.</b> The AI outlines it and marks the zone around it.</p>
+  <p class="small muted legend">
+    <span><span class="key new"></span> dumpster</span>
+    <span><span class="key zone"></span> zone (watched for dumping)</span>
+    <span><span class="key old"></span> now</span></p>
+  <div class="photo-wrap">
+    <canvas id="pic" class="photo tappable" aria-label="Camera photo: tap the dumpster"></canvas>
+    <div id="pic-msg" class="photo-msg">Taking a photo…</div>
+  </div>
+  <div id="study" class="study" hidden>
+    <div class="bar"><div id="study-bar"></div></div>
+    <p id="study-text" class="small"></p>
+  </div>
+  <div class="row">
+    <button id="zoom" class="link">Show whole picture</button>
+    <span id="count" class="small muted"></span>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button id="tab-dumpster" class="tab on" role="tab">Dumpster <span id="d-state" class="small"></span></button>
+    <button id="tab-zone" class="tab" role="tab">Zone <span id="z-state" class="small"></span></button>
+  </div>
+
+  <div id="panel-dumpster" class="panel">
+    <div id="d-ai" hidden>
+      <p class="small">Outline not right? Pick what your next tap does:</p>
+      <div class="buttons">
+        <button id="d-add" class="btn on">＋ Add a missed part</button>
+        <button id="d-remove" class="btn">－ Remove a wrong part</button>
+      </div>
+    </div>
+    <p class="small links">
+      <button id="d-hand" class="link">Draw the dumpster by hand</button>
+      <button id="d-ai-again" class="link" hidden>Let the AI outline it</button>
+      <button id="d-keep" class="link">Keep the current dumpster</button>
+    </p>
+  </div>
+
+  <div id="panel-zone" class="panel" hidden>
+    <div id="z-ai" hidden>
+      <p class="small">The zone is the ground around the dumpster where things get dumped.</p>
+      <div class="buttons">
+        <button id="z-smaller" class="btn">Smaller</button>
+        <button id="z-bigger" class="btn">Bigger</button>
+      </div>
+    </div>
+    <p id="z-hand-help" class="small" hidden>Tap the corners of the ground where things get dumped, one after another.
+      Leave out walls, the street and places people walk past.</p>
+    <p class="small links">
+      <button id="z-hand" class="link">Draw the zone by hand</button>
+      <button id="z-ai-again" class="link" hidden>Let the AI mark it around the dumpster</button>
+      <button id="z-keep" class="link">Keep the current zone</button>
+    </p>
+  </div>
+
+  <div class="buttons">
+    <button id="undo-pt" class="btn" disabled>↶ Undo last tap</button>
+    <button id="clear" class="btn" disabled>Start over</button>
+  </div>
+  <div class="buttons">
+    <button id="save" class="btn good" disabled>Save</button>
+    <a class="btn" href="/">Cancel</a>
+  </div>
+  <div id="progress" class="progress" hidden></div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('fix.js') }}"></script>{% endblock %}

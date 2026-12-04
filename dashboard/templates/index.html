@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body %}
+<section id="banner" class="banner checking">Checking…</section>
+
+<section class="card">
+  <div class="photo-wrap">
+    <canvas id="live" class="photo" aria-label="Live photo from the camera"></canvas>
+    <div id="live-msg" class="photo-msg">Loading photo…</div>
+    <span id="live-state" class="live-state"></span>
+  </div>
+  <div class="row small muted">
+    <span><span class="key zone"></span> zone being watched</span>
+    <span id="dumpster-key"><span class="key dumpster"></span> dumpster</span>
+  </div>
+  <div class="buttons">
+    <button id="siren" class="btn danger" data-confirm="Tap again to sound the siren">🔊 Sound siren</button>
+    <button id="pause" class="btn" data-confirm="Tap again to pause (no alerts!)">⏸ Pause</button>
+    <button id="resume" class="btn good" hidden>▶ Resume</button>
+  </div>
+  <a class="btn wide" href="/fix">🛠 Fix the dumpster &amp; zone</a>
+  <div id="progress" class="progress" hidden></div>
+</section>
+
+<details class="card alerts" id="alerts">
+  <summary><h2>📱 Get alerts on your phone</h2></summary>
+  <div id="alerts-body"><p class="muted small">Loading…</p></div>
+</details>
+
+<section>
+  <div class="section-head"><h2>Events</h2></div>
+  <p class="small muted">Tell us if each alert was real: it helps make DumpWatch more accurate.</p>
+  <div id="events"></div>
+  <button id="more" class="btn" hidden>Show older events</button>
+</section>
+
+<p class="footer small"><a href="/changes">Change history</a></p>
+{% endblock %}
+{% block scripts %}<script src="{{ asset('index.js') }}"></script>{% endblock %}

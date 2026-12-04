@@ -1,0 +1,1312 @@
+#!/usr/bin/env python3
+"""DumpWatch: watches a camera for illegal dumping and raises alarms.
+
+How it decides something was dumped:
+  1. It keeps a picture of what the dump zone normally looks like.
+  2. People and vehicles are found by an AI model (YOLO) and ignored while present.
+  3. If a new object appears in the zone and stays still for `persist_seconds`
+     after they move away, that's dumping -> alarm, snapshot, video clip.
+
+Usage:
+  python dumpwatch.py --setup-zone            # click the corners of the dump zone
+  python dumpwatch.py --show                  # run with a live preview window
+  python dumpwatch.py                         # run normally (headless)
+  python dumpwatch.py --source clip.mp4 --debug-video out.mp4   # test on a recording
+  python dumpwatch.py --test-alarms           # fire every alarm once
+"""
+import os
+import queue
+
+# rtsp_transport tcp: steadier RTSP. timeout: give up on a dead camera after 10 s (microseconds).
+# tls_verify 0: Wyze's rtsps certificate is self-signed for the name "RTSP Server", which FFmpeg
+# cannot verify, so certificate checking is off. The video is still encrypted; a device on the same
+# network could impersonate the camera. Accepted for a home/building LAN; revisit if that changes.
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                      "rtsp_transport;tcp|timeout;10000000|tls_verify;0")
+
+import argparse
+import collections
+import csv
+import datetime as dt
+import json
+import logging
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import yaml
+
+from alarms import Alarms, is_armed
+
+BASE = Path(__file__).resolve().parent
+log = logging.getLogger("dumpwatch")
+
+# COCO class ids used by YOLO
+VISITOR_CLASSES = {0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+DUMP_CLASSES = {56: "chair", 57: "couch",
+                59: "bed/mattress", 60: "table", 62: "tv", 68: "microwave", 69: "oven",
+                72: "refrigerator"}
+
+
+@dataclass
+class Det:
+    cls: int
+    box: tuple  # x1, y1, x2, y2 in analysis pixels
+    conf: float
+    tid: int = -1
+
+    @property
+    def name(self):
+        return VISITOR_CLASSES.get(self.cls) or DUMP_CLASSES.get(self.cls, str(self.cls))
+
+
+@dataclass
+class Event:
+    kind: str                      # "dumping" or "warning"
+    boxes: list = field(default_factory=list)
+    labels: list = field(default_factory=list)
+    visitor_seen: bool = True
+
+
+# ---------------------------------------------------------------- video input
+class Source:
+    """Reads a camera (RTSP/USB) in a background thread, or a video file frame by frame."""
+
+    def __init__(self, src, fps: float):
+        self.src = int(src) if str(src).isdigit() else str(src)
+        self.is_file = isinstance(self.src, str) and Path(self.src).is_file()
+        self.fps = fps
+        self.cap = None
+        if self.is_file:
+            self.cap = cv2.VideoCapture(self.src)
+            self.file_fps = self.cap.get(cv2.CAP_PROP_FPS) or 30
+            self.step = max(1, round(self.file_fps / fps))
+            self.idx = 0
+        else:
+            self._frame = None
+            self._stamp = 0.0
+            self._lock = threading.Lock()
+            threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        backoff = 2
+        while True:
+            cap = cv2.VideoCapture(self.src)
+            if not cap.isOpened():
+                log.warning("Cannot open camera %s, retrying in %ss", self.src, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            log.info("Camera connected")
+            backoff = 2
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    log.warning("Camera stream dropped, reconnecting")
+                    break
+                with self._lock:
+                    self._frame, self._stamp = frame, time.time()
+            cap.release()
+            time.sleep(1)
+
+    def read(self):
+        """Returns (frame, t). frame is None at end of file or if no new frame yet."""
+        if self.is_file:
+            frame = None
+            for _ in range(self.step):
+                ok, f = self.cap.read()
+                if not ok:
+                    return None, None
+                frame = f
+                self.idx += 1
+            return frame, self.idx / self.file_fps
+        with self._lock:
+            return (None if self._frame is None else self._frame.copy()), self._stamp
+
+    def age(self):
+        return 0 if self.is_file else time.time() - self._stamp
+
+
+# ---------------------------------------------------------------- AI detector
+class Detector:
+    def __init__(self, d: dict):
+        self.model = self._load(d)
+        self.conf = d.get("confidence", 0.4)
+        self.device = d.get("device")
+        self.imgsz = d.get("image_size", 960)
+        self.classes = sorted(set(VISITOR_CLASSES) | set(DUMP_CLASSES))
+
+    @staticmethod
+    def _load(d: dict):
+        """The YOLO model, run by OpenVINO when detection.openvino is on: ~2.5x faster on a CPU
+        (tested on the Ryzen PC, same detections). It is converted once, next to the .pt file,
+        and PyTorch is used if OpenVINO is missing or the conversion fails."""
+        from ultralytics import YOLO
+        name = d.get("model", "yolo11n.pt")
+        pt = BASE / name if (BASE / name).exists() else Path(name)
+        if d.get("openvino") and pt.suffix == ".pt":
+            ov_dir = pt.with_name(pt.stem + "_openvino_model")
+            try:
+                import openvino  # noqa: F401  (only to fail early if it is not installed)
+                if not (ov_dir / "metadata.yaml").exists():
+                    log.info("Converting %s for OpenVINO (one time, about a minute)...", pt.name)
+                    YOLO(str(pt)).export(format="openvino", imgsz=d.get("image_size", 960),
+                                         dynamic=True)
+                model = YOLO(str(ov_dir), task="detect")
+                log.info("AI model: %s (OpenVINO)", ov_dir.name)
+                return model
+            except Exception as e:
+                log.warning("OpenVINO not used (%s); running %s with PyTorch (slower)", e, pt.name)
+        log.info("AI model: %s (PyTorch)", pt.name)
+        return YOLO(str(pt))
+
+    def __call__(self, img):
+        r = self.model.predict(img, conf=self.conf, classes=self.classes,
+                               device=self.device, imgsz=self.imgsz, verbose=False)[0]
+        return [Det(int(b.cls), tuple(b.xyxy[0].tolist()), float(b.conf)) for b in r.boxes]
+
+
+class NoDetector:
+    def __call__(self, img):
+        return []
+
+
+# ---------------------------------------------------------------- dumping logic
+class Watcher:
+    def __init__(self, d: dict, shape, zone_pts):
+        """zone_pts: polygon in pixels of the working image."""
+        self.h, self.w = shape
+        self.thr = d.get("diff_threshold", 30)
+        self.persist_s = d.get("persist_seconds", 10)
+        self.light_frac = d.get("lighting_change", 0.5)
+        self.require_visitor = d.get("require_visitor", False)
+        self.warn_after = d.get("warn_after_seconds", 0)
+        pts = np.asarray(zone_pts, np.int32)
+        self.zone = np.zeros((self.h, self.w), np.uint8)
+        cv2.fillPoly(self.zone, [pts], 255)
+        self.zone_pts = pts
+        self.zone_px = max(1, cv2.countNonZero(self.zone))
+        self.min_area = d.get("min_object_size", 0.01) * self.zone_px
+        self.ref = None
+        self.persist = np.zeros((self.h, self.w), np.float32)
+        self.changed = np.zeros((self.h, self.w), np.uint8)
+        self.last_t = None
+        self.last_visitor_t = -1e9
+        self.presence_start = None
+        self.presence_last = -1e9
+        self.warned_now = False
+        self.recent_boxes = []    # (box, t): people/vehicles stay "hidden" briefly after the AI loses them
+        self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    def box_in_zone(self, box) -> bool:
+        x1, y1, x2, y2 = [int(v) for v in box]
+        x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, self.w), min(y2, self.h)
+        if x2 <= x1 or y2 <= y1:
+            return False
+        foot = y2 - max(1, (y2 - y1) // 4)       # bottom quarter = where they stand
+        return cv2.countNonZero(self.zone[foot:y2, x1:x2]) > 0
+
+    def reset_region(self, box, img):
+        """A long-parked vehicle drove away: its empty spot is the new normal."""
+        x1, y1, x2, y2 = [int(v) for v in box]
+        x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, self.w), min(y2, self.h)
+        if self.ref is not None and x2 > x1 and y2 > y1:
+            self.ref[y1:y2, x1:x2] = img[y1:y2, x1:x2]
+            self.persist[y1:y2, x1:x2] = 0
+
+    def update(self, gray, dets, t) -> list:
+        dt_ = 0.0 if self.last_t is None else float(np.clip(t - self.last_t, 0, 1.0))
+        self.last_t = t
+        events = []
+        if self.ref is None:
+            self.ref = gray.astype(np.float32)
+            return events
+
+        visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
+        in_zone = [d for d in visitors if self.box_in_zone(d.box)]
+        if in_zone:
+            self.last_visitor_t = t
+
+        # People/vehicles hide what's behind them: don't judge those pixels
+        # (kept for 2 s after the AI last saw them, because it misses frames)
+        self.recent_boxes = [(b, s) for b, s in self.recent_boxes if t - s <= 2.0]
+        self.recent_boxes += [(d.box, t) for d in visitors]
+        occ = np.zeros_like(self.zone)
+        for box, _ in self.recent_boxes:
+            x1, y1, x2, y2 = box
+            pw, ph = (x2 - x1) * 0.2, (y2 - y1) * 0.1
+            cv2.rectangle(occ, (int(x1 - pw), int(y1 - ph)), (int(x2 + pw), int(y2 + ph)), 255, -1)
+
+        # Colour difference (largest of B, G, R) so a red chair on grey asphalt still stands out
+        diff = cv2.absdiff(gray, cv2.convertScaleAbs(self.ref))
+        if diff.ndim == 3:
+            diff = diff.max(axis=2)
+        changed = np.where(diff > self.thr, 255, 0).astype(np.uint8)
+        changed = cv2.bitwise_and(changed, self.zone)
+        changed = cv2.morphologyEx(changed, cv2.MORPH_OPEN, self.kernel)
+        changed = cv2.morphologyEx(changed, cv2.MORPH_CLOSE, self.kernel, iterations=2)
+        visible = cv2.bitwise_and(changed, cv2.bitwise_not(occ))
+        self.changed = visible
+
+        # Sudden big change with nobody around = lights/sun/rain, not dumping
+        if cv2.countNonZero(visible) / self.zone_px > self.light_frac and not in_zone:
+            log.info("Large lighting change, refreshing background")
+            self.ref = gray.astype(np.float32)
+            self.persist[:] = 0
+            return events
+
+        ch, oc = visible > 0, occ > 0
+        self.persist[ch] += dt_
+        self.persist[~ch & ~oc] = 0                # flicker resets; hidden pixels keep their count
+
+        stable = np.where(self.persist >= self.persist_s, 255, 0).astype(np.uint8)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(stable)
+        blobs = [tuple(int(v) for v in stats[i, :4]) for i in range(1, n)
+                 if stats[i, cv2.CC_STAT_AREA] >= self.min_area]
+        if blobs:
+            recent = t - self.last_visitor_t < 300
+            if recent or not self.require_visitor:
+                labels = sorted({d.name for d in dets if d.cls in DUMP_CLASSES
+                                 and any(_overlap(d.box, b) > 0.4 for b in blobs)})
+                events.append(Event("dumping", blobs, labels, recent))
+            for x, y, w, h in blobs:              # learn it as the new normal: no repeat alarms
+                self.ref[y:y + h, x:x + w] = gray[y:y + h, x:x + w]
+                self.persist[y:y + h, x:x + w] = 0
+
+        stale = self.persist >= 3 * self.persist_s  # small leftovers: absorb quietly
+        if stale.any():
+            self.ref[stale] = gray[stale]
+            self.persist[stale] = 0
+
+        # Slowly follow daylight changes, only while nobody is around
+        if not in_zone and t - self.last_visitor_t > 3:
+            cv2.accumulateWeighted(gray.astype(np.float32), self.ref, 0.02,
+                                   mask=cv2.bitwise_not(cv2.bitwise_or(changed, occ)))
+
+        # Optional early warning: someone has been in the zone continuously (gaps < 5 s allowed)
+        if self.warn_after > 0:
+            if in_zone:
+                if self.presence_start is None or t - self.presence_last > 5:
+                    self.presence_start, self.warned_now = t, False
+                self.presence_last = t
+                if t - self.presence_start >= self.warn_after and not self.warned_now:
+                    self.warned_now = True
+                    events.append(Event("warning", [_xywh(d.box) for d in in_zone],
+                                        sorted({d.name for d in in_zone})))
+        return events
+
+
+class Fixtures:
+    """Things the AI keeps seeing in the same place (the dumpster, bins, parked cars)
+    are scenery, not visitors. People are never treated as scenery."""
+
+    def __init__(self, d: dict):
+        self.after = d.get("fixture_seconds", 30)
+        self.startup = d.get("startup_seconds", 5)
+        self.parked = d.get("parked_vehicle_seconds", 600)
+        self.tracks = []   # dict(box, cls, first, last, fixture_since)
+        self.t0 = None
+
+    def filter(self, dets, t):
+        """Returns (active detections, boxes of long-parked things that just left)."""
+        if self.t0 is None:
+            self.t0 = t
+        active, matched = [], set()
+        for d in dets:
+            if d.cls == 0:
+                active.append(d)
+                continue
+            best, score = None, 0.5
+            for i, tr in enumerate(self.tracks):
+                s = _iou(d.box, tr["box"])
+                if s > score and i not in matched:
+                    best, score = i, s
+            if best is None:
+                self.tracks.append(dict(box=d.box, cls=d.cls, first=t, last=t, fixture_since=None))
+                best = len(self.tracks) - 1
+            tr = self.tracks[best]
+            matched.add(best)
+            tr["last"] = t
+            tr["box"] = tuple(0.8 * a + 0.2 * b for a, b in zip(tr["box"], d.box))
+            if tr["fixture_since"] is None and (
+                    t - tr["first"] >= self.after or
+                    (tr["first"] - self.t0 <= 1.0 and t - self.t0 >= self.startup)):
+                tr["fixture_since"] = t
+            if tr["fixture_since"] is None:
+                active.append(d)
+        left, keep = [], []
+        for tr in self.tracks:
+            gone = t - tr["last"] > 5
+            if gone and tr["fixture_since"] is not None and t - tr["first"] >= self.parked:
+                left.append(tr["box"])
+            if not gone or (tr["fixture_since"] is not None and t - tr["last"] < 60):
+                keep.append(tr)      # fixtures survive short AI misses
+        self.tracks = keep
+        return active, left
+
+
+def _iou(a, b):
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _share_in_polygons(box, polys):
+    """Share of box (x1, y1, x2, y2) covered by any of the polygons (full-frame px)."""
+    x1, y1, x2, y2 = [int(v) for v in box]
+    w, h = max(1, x2 - x1), max(1, y2 - y1)
+    m = np.zeros((h, w), np.uint8)
+    for p in polys:
+        cv2.fillPoly(m, [(np.asarray(p) - [x1, y1]).astype(np.int32)], 1)
+    return cv2.countNonZero(m) / (w * h)
+
+
+def _xywh(box):
+    x1, y1, x2, y2 = [int(v) for v in box]
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _overlap(box, blob):
+    """Share of the AI box that lies inside the changed blob (0-1)."""
+    x1, y1, x2, y2 = box
+    bx, by, bw, bh = blob
+    iw = max(0.0, min(x2, bx + bw) - max(x1, bx))
+    ih = max(0.0, min(y2, by + bh) - max(y1, by))
+    return iw * ih / max(1.0, (x2 - x1) * (y2 - y1))
+
+
+# ---------------------------------------------------------------- recording
+def load_dumpster_polygon(path: Path):
+    d = json.loads(path.read_text())
+    if "polygon" in d:
+        return d["polygon"]
+    x0, y0, x1, y1 = d["box"]                       # older rectangle format
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+
+class DumpsterCheck:
+    """Is the dumpster where it belongs? (garbage trucks move it and leave it out of place)
+
+    --setup-dumpster stores its outline (a polygon, since the camera sees it at an angle)
+    and what it looks like; only pixels inside the outline are compared. Every few seconds the area
+    around that box is searched for the same shape (edge pattern, so it copes with
+    sun and shade). Results: "in_place", "moved" (found, but shifted) or "missing"
+    (not found: taken away or blocked). Day colour and night infrared look different, so
+    one reference picture is kept for each; a missing one is learned the first time the
+    scene is quiet in that light."""
+
+    WORK_W = 1536                      # the full frame is shrunk to this width for the check
+
+    def __init__(self, d: dict, folder: Path):
+        self.enabled = bool(d.get("enabled", True))
+        self.folder = folder
+        self.every = float(d.get("check_seconds", 2))
+        self.threshold = float(d.get("match_threshold", 0.45))
+        self.tolerance = float(d.get("move_tolerance", 0.15))
+        self.margin = float(d.get("search_margin", 1.0))
+        self.poly = None
+        self.refs = {}
+        f = folder / "dumpster.json"
+        if self.enabled and f.exists():
+            self.poly = load_dumpster_polygon(f)                 # [[x, y], ...] as fractions
+            for mode in ("day", "night"):
+                ref_file = folder / f"dumpster_ref_{mode}.png"
+                r = cv2.imread(str(ref_file), cv2.IMREAD_GRAYSCALE) if ref_file.exists() else None
+                if r is not None:
+                    self.refs[mode] = r
+        self.active = self.enabled and self.poly is not None
+        self.last_check = -1e9
+        self.status, self.score, self.found = "in_place", 1.0, None
+        self.offset, self.shift = (0.0, 0.0), 0.0       # where it was found vs its home, full-frame px
+        self.spots = {}                                  # recent positions (offset px) -> last seen t
+        self.quiet_since = None
+
+    @staticmethod
+    def _edges(gray):
+        g = cv2.createCLAHE(2.0, (8, 8)).apply(gray)
+        g = cv2.GaussianBlur(g, (3, 3), 0)
+        gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)
+        return cv2.magnitude(gx, gy)
+
+    @staticmethod
+    def light_mode(frame) -> str:
+        small = cv2.resize(frame, (160, 60))
+        sat = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1].mean()
+        return "night" if sat < 12 else "day"          # infrared night video is grey
+
+    def _work(self, frame):
+        s = self.WORK_W / frame.shape[1]
+        gray = cv2.cvtColor(cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA),
+                            cv2.COLOR_BGR2GRAY)
+        H, W = gray.shape
+        pts = (np.array(self.poly) * [W, H]).astype(np.int32)
+        x0, y0 = pts.min(0)
+        x1, y1 = pts.max(0) + 1
+        return gray, s, (int(x0), int(y0), int(x1), int(y1))
+
+    def save_reference(self, frame, mode=None):
+        gray, _, (x0, y0, x1, y1) = self._work(frame)
+        mode = mode or self.light_mode(frame)
+        self.refs[mode] = gray[y0:y1, x0:x1].copy()
+        cv2.imwrite(str(self.folder / f"dumpster_ref_{mode}.png"), self.refs[mode])
+        return mode
+
+    def update(self, frame, t, quiet: bool):
+        """quiet: no person or vehicle seen lately. Returns the status (checked every few s)."""
+        if not self.active or t - self.last_check < self.every:
+            return self.status
+        self.last_check = t
+        mode = self.light_mode(frame)
+        if mode not in self.refs:
+            # first time in this light: learn the look once the scene has been quiet a while
+            self.quiet_since = (self.quiet_since or t) if quiet else None
+            if self.quiet_since is not None and t - self.quiet_since > 120:
+                self.save_reference(frame, mode)
+                log.info("Learned what the dumpster looks like in %s light", mode)
+            return self.status
+        ref = self.refs[mode]
+        gray, s, (x0, y0, x1, y1) = self._work(frame)
+        H, W = gray.shape
+        bw, bh = x1 - x0, y1 - y0
+        sx0, sy0 = max(0, int(x0 - bw * self.margin)), max(0, int(y0 - bh * self.margin))
+        sx1, sy1 = min(W, int(x1 + bw * self.margin)), min(H, int(y1 + bh * self.margin))
+        area = gray[sy0:sy1, sx0:sx1]
+        if area.shape[0] < ref.shape[0] or area.shape[1] < ref.shape[1]:
+            return self.status
+        pts = (np.array(self.poly) * [W, H]).astype(np.int32) - [x0, y0]
+        mask = np.zeros(ref.shape, np.uint8)
+        cv2.fillPoly(mask, [pts.astype(np.int32)], 1)
+        res = cv2.matchTemplate(self._edges(area), self._edges(ref), cv2.TM_CCOEFF_NORMED,
+                                mask=mask.astype(np.float32))
+        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, best, _, (bx, by) = cv2.minMaxLoc(res)
+        fx, fy = bx + sx0, by + sy0
+        shift = np.hypot(fx - x0, fy - y0) / max(bw, 1)
+        self.score = float(best)
+        if best < self.threshold:
+            self.status, self.found = "missing", None
+        else:
+            # found = the outline moved by the same offset, in full-frame pixels
+            self.offset = ((fx - x0) / s, (fy - y0) / s)
+            self.found = True
+            key = (round(self.offset[0] / 20) * 20, round(self.offset[1] / 20) * 20)
+            self.spots[key] = t                   # every spot it stood in, and when
+            self.status = "in_place" if shift <= self.tolerance else "moved"
+        self.shift = shift
+        return self.status
+
+    def width_px(self, shape) -> float:
+        p = self.home_poly(shape)
+        return float(p[:, 0].max() - p[:, 0].min())
+
+    def reset(self):
+        """After the home position changed: start fresh as "in place"."""
+        self.status, self.score, self.found = "in_place", 1.0, None
+        self.offset, self.shift = (0.0, 0.0), 0.0
+        self.spots = {}
+        self.last_check = -1e9
+
+    def home_poly(self, shape):
+        H, W = shape[:2]
+        return (np.array(self.poly) * [W, H]).astype(np.int32)
+
+    def found_poly(self, shape):
+        if not self.found:
+            return None
+        return (self.home_poly(shape) + np.array(self.offset)).astype(np.int32)
+
+    def outlines(self, shape, t=None, window=None):
+        """Home outline, where it is now, and (with t, window) every spot it stood in
+        during the last `window` seconds: a spot it just left also changes. Full-frame px."""
+        home = self.home_poly(shape)
+        out = [home]
+        f = self.found_poly(shape)
+        if f is not None:
+            out.append(f)
+        if t is not None and window:
+            self.spots = {k: v for k, v in self.spots.items() if t - v <= window}
+            out += [(home + np.array(k)).astype(np.int32) for k in self.spots]
+        return out
+
+    def describe(self) -> str:
+        if self.status == "missing":
+            return "The dumpster is not at its spot (moved away, or something is blocking the view)."
+        return f"The dumpster is out of place (shifted about {self.shift:.0%} of its width)."
+
+    def draw(self, out):
+        if not self.active:
+            return out
+        home = self.home_poly(out.shape)
+        ok = self.status == "in_place"
+        color = (0, 200, 0) if ok else (0, 140, 255)
+        cv2.polylines(out, [home], True, color, 3)
+        x0, y0 = home.min(0)
+        cv2.putText(out, f"dumpster home: {self.status} ({self.score:.2f})", (int(x0), max(25, int(y0) - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
+        f = self.found_poly(out.shape)
+        if f is not None and not ok:
+            cv2.polylines(out, [f], True, (255, 0, 255), 3)
+            fx0, fy0 = f.min(0)
+            cv2.putText(out, "dumpster now", (int(fx0), max(25, int(fy0) - 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0, (255, 0, 255), 2)
+        return out
+
+
+class DumpsterAlerts:
+    """Turns DumpsterCheck results into mild alerts, and says when a dumping blob is really
+    just the dumpster having moved."""
+
+    def __init__(self, d: dict):
+        self.after = 60 * float(d.get("misplaced_minutes", 10))
+        self.quiet_s = float(d.get("quiet_seconds", 120))
+        self.back_s = 60.0
+        self.ignore_after_s = 60 * float(d.get("ignore_dumping_minutes", 15))
+        self.bad_since = None
+        self.good_since = None
+        self.alerted = False
+        self.last_moved = -1e9
+
+    def update(self, status, t, last_visitor_t):
+        """Returns "misplaced", "back" or None."""
+        if status == "moved":                  # found elsewhere: we know it was moved
+            self.last_moved = t
+        if status != "in_place":
+            self.good_since = None
+            self.bad_since = self.bad_since or t
+            quiet = t - last_visitor_t > self.quiet_s
+            if not self.alerted and t - self.bad_since >= self.after and quiet:
+                self.alerted = True
+                return "misplaced"
+        else:
+            self.bad_since = None
+            self.good_since = self.good_since or t
+            if self.alerted and t - self.good_since >= self.back_s:
+                self.alerted = False
+                return "back"
+        return None
+
+    def reset(self):
+        self.bad_since = self.good_since = None
+        self.alerted = False
+
+    def recently_moved(self, t) -> bool:
+        """Only when it was positively found somewhere else. "missing" could also be an
+        item dumped right in front of it, and that must still raise the alarm."""
+        return t - self.last_moved < self.ignore_after_s
+
+
+class Recorder:
+    """Keeps the last few seconds in memory; on an event writes before+after to an MP4.
+
+    Clips are shrunk to max_width and encoded as H.264 by a bundled ffmpeg
+    (imageio-ffmpeg): about 10 MB a minute at 2560 wide. OpenCV's own writer is only a
+    fallback: on the Mac it cannot do H.264 above 4096 wide and fell back to MPEG-4,
+    which made 200+ MB clips and damaged frames. Every saved clip is read back and checked."""
+
+    def __init__(self, rec: dict, fps: float, folder: Path, on_problem=None):
+        self.fps = fps                  # the rate asked for; the PC may manage less
+        self.clip_fps = fps             # the rate frames really arrived at (set per clip)
+        self.pre_s = float(rec.get("pre_seconds", 15))
+        self.pre = collections.deque(maxlen=max(1, int(self.pre_s * fps) + 1))   # (t, jpeg)
+        self.post_s = rec.get("post_seconds", 45)
+        self.max_width = int(rec.get("max_width", 2560))
+        self.crf = int(rec.get("quality_crf", 26))
+        self.warn_mb = float(rec.get("warn_mb", 50))
+        self.keep_days = rec.get("keep_days")
+        self.folder = folder
+        self.on_problem = on_problem or (lambda msg: None)
+        self.size = None            # (w, h) of saved clips, set from the first frame
+        self.writer = None          # ("ffmpeg", Popen) or ("cv2", VideoWriter)
+        self.stop_t = 0.0
+        self.path = None
+        self.n_written = 0
+        self.cleanup()
+        # Shrinking + JPEG (or clip writing) takes ~0.1 s a frame on the PC: done on a thread
+        # of its own so the watch loop does not wait for it. Small queue: if the thread falls
+        # behind, add() waits instead of piling up full-size frames in memory.
+        self._q = queue.Queue(maxsize=2)
+        threading.Thread(target=self._work, name="recorder", daemon=True).start()
+
+    def _work(self):
+        while True:
+            frame, t = self._q.get()
+            try:
+                self._add_now(frame, t)
+            except Exception:
+                log.exception("Recorder could not take a frame")
+            finally:
+                self._q.task_done()
+
+    def _drain(self):
+        """Wait until every queued frame is handled (before reading or changing the buffer)."""
+        self._q.join()
+
+    @property
+    def recording(self) -> bool:
+        """A clip is being written."""
+        self._drain()
+        return self.writer is not None
+
+    def _shrink(self, frame):
+        if self.size is None:
+            h, w = frame.shape[:2]
+            if w > self.max_width:
+                w, h = self.max_width, round(h * self.max_width / w / 2) * 2
+            self.size = (w - w % 2, h - h % 2)
+        if (frame.shape[1], frame.shape[0]) != self.size:
+            frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        return frame
+
+    def add(self, frame, t):
+        """Hand a frame to the recorder thread. The caller must not change the frame afterwards."""
+        self._q.put((frame, t))
+
+    def _add_now(self, frame, t):
+        small = self._shrink(frame)
+        if self.writer is not None:
+            self._write(small)
+            if t >= self.stop_t:
+                self._finish()
+        else:
+            self.pre.append((t, cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 90])[1]))
+            while t - self.pre[0][0] > self.pre_s:
+                self.pre.popleft()
+
+    def recent(self):
+        """The "before" frames as [(t, jpeg), ...], e.g. for a quick phone clip of the drop.
+        Empty while a clip is being written (its frames go straight to the file)."""
+        self._drain()
+        return list(self.pre)
+
+    @staticmethod
+    def measured_fps(frames, wanted: float) -> float:
+        """Frames per second they really arrived at (the PC can be slower than process_fps),
+        so a clip plays at real speed instead of fast-forwarded."""
+        if len(frames) >= 2 and frames[-1][0] > frames[0][0]:
+            return float(np.clip((len(frames) - 1) / (frames[-1][0] - frames[0][0]), 0.5, wanted))
+        return wanted
+
+    def _open(self, path: Path):
+        w, h = self.size
+        try:
+            import subprocess
+            import imageio_ffmpeg
+            cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                   "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{self.clip_fps:.3f}",
+                   "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.crf),
+                   "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
+            return "ffmpeg", subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        except Exception as e:
+            log.warning("ffmpeg not available (%s); using OpenCV's video writer", e)
+        for codec in ("avc1", "mp4v"):
+            vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), self.clip_fps, (w, h))
+            if vw.isOpened():
+                if codec != "avc1":
+                    log.warning("Clips use MPEG-4 (large files). pip install imageio-ffmpeg")
+                return "cv2", vw
+        raise RuntimeError("no video writer could be opened")
+
+    def _write(self, frame):
+        kind, w = self.writer
+        try:
+            if kind == "ffmpeg":
+                w.stdin.write(frame.tobytes())
+            else:
+                w.write(frame)
+            self.n_written += 1
+        except Exception as e:
+            log.error("Writing clip %s failed: %s", self.path, e)
+            self.writer = None
+            self.on_problem(f"Video clip {self.path.name} could not be written: {e}")
+
+    def start(self, name: str, t: float, shape) -> Path:
+        self._drain()                   # the recorder thread is idle from here until the next add()
+        self.stop_t = max(self.stop_t, t + self.post_s)
+        if self.writer is not None:
+            return self.path
+        self.path = self.folder / f"{name}.mp4"
+        if self.size is None:
+            self._shrink(np.zeros(shape, np.uint8))
+        self.clip_fps = self.measured_fps(list(self.pre), self.fps)
+        try:
+            self.writer = self._open(self.path)
+        except Exception as e:
+            log.error("Cannot record clip: %s", e)
+            self.on_problem(f"Video clip could not be started: {e}")
+            return self.path
+        self.n_written = 0
+        for _, buf in self.pre:
+            self._write(cv2.imdecode(buf, cv2.IMREAD_COLOR))
+        self.pre.clear()
+        return self.path
+
+    def _finish(self):
+        kind, w = self.writer
+        self.writer = None
+        if kind == "ffmpeg":
+            try:
+                w.stdin.close()
+                w.wait(timeout=60)
+            except Exception as e:
+                log.error("ffmpeg did not finish: %s", e)
+        else:
+            w.release()
+        path, expected = self.path, self.n_written
+        threading.Thread(target=self._verify, args=(path, expected, self.clip_fps), daemon=True).start()
+
+    def _verify(self, path: Path, expected: int, fps: float):
+        """Read the clip back: is it there, playable, complete, and not huge?"""
+        mb = path.stat().st_size / 1e6 if path.exists() else 0
+        cap = cv2.VideoCapture(str(path))
+        frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+        readable = cap.isOpened() and cap.read()[0]
+        cap.release()
+        if not readable or frames < 0.9 * expected:
+            msg = f"Video clip {path.name} is damaged or incomplete ({frames}/{expected} frames)."
+            log.error(msg)
+            self.on_problem(msg)
+            return
+        log.info("Saved clip %s (%.1f MB, %d frames, %.0f s at %.1f fps)", path.name, mb, frames,
+                 frames / fps, fps)
+        if mb > self.warn_mb:
+            log.warning("Clip %s is %.0f MB, larger than warn_mb=%.0f", path.name, mb, self.warn_mb)
+
+    def cleanup(self):
+        """Delete snapshots and clips older than keep_days (events.csv is kept)."""
+        if not self.keep_days:
+            return
+        cutoff = time.time() - float(self.keep_days) * 86400
+        old = [f for f in self.folder.glob("*") if f.suffix in (".jpg", ".mp4") and f.stat().st_mtime < cutoff]
+        for f in old:
+            f.unlink()
+        if old:
+            log.info("Deleted %d event files older than %s days", len(old), self.keep_days)
+
+    def close(self):
+        self._drain()
+        if self.writer is not None:
+            self._finish()
+
+
+def phone_clip(frames, path: Path, fps: float, max_width: int = 1280, crf: int = 30) -> Path | None:
+    """Small MP4 for the phone from [(t, jpeg), ...] (the seconds before an alarm, which show
+    the drop). About 1-2 MB, so ntfy.sh accepts it. Returns None if it could not be made."""
+    if len(frames) < 2:
+        return None
+    first = cv2.imdecode(frames[0][1], cv2.IMREAD_COLOR)
+    h, w = first.shape[:2]
+    if w > max_width:
+        w, h = max_width, round(h * max_width / w / 2) * 2
+    w -= w % 2
+    try:
+        import subprocess
+        import imageio_ffmpeg
+        cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps:.3f}",
+               "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+               "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        for _, buf in frames:
+            f = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            p.stdin.write(cv2.resize(f, (w, h), interpolation=cv2.INTER_AREA).tobytes())
+        p.stdin.close()
+        p.wait(timeout=60)
+        return path if p.returncode == 0 and path.exists() else None
+    except Exception as e:
+        log.error("Phone clip %s could not be made: %s", path.name, e)
+        return None
+
+
+# ---------------------------------------------------------------- helpers
+def send_quick_clip(alarms, frames, fps, path: Path):
+    """Right after a dumping alarm: the seconds before it (the drop) as a short phone video."""
+    t0 = time.time()
+    when = dt.datetime.now().strftime("%I:%M %p")          # started right at the alarm
+    if phone_clip(frames, path, fps) is None:
+        return
+    log.info("Quick clip %s made in %.1f s (%.0f s of video)", path.name, time.time() - t0,
+             frames[-1][0] - frames[0][0])
+    alarms.video("What just happened", f"The {len(frames) / fps:.0f} seconds before the "
+                 f"{when} dumping alarm.", path)
+
+
+def load_config(path: Path) -> dict:
+    cfg = yaml.safe_load(path.read_text())
+    zone_file = path.parent / "zone.json"
+    if zone_file.exists():
+        cfg["zone"]["polygon"] = json.loads(zone_file.read_text())["polygon"]
+    return cfg
+
+
+class View:
+    """The working area: the dump zone plus a margin, cropped from the full frame.
+
+    Working on a crop means far-away dumpsters still give the AI enough pixels."""
+
+    def __init__(self, frame_shape, polygon, d: dict):
+        H, W = frame_shape[:2]
+        P = np.array(polygon, np.float32) * [W, H]
+        (x0, y0), (x1, y1) = P.min(0), P.max(0)
+        m = d.get("zone_margin", 0.6)
+        mx, my = (x1 - x0) * m, (y1 - y0) * m
+        self.x0, self.y0 = int(max(0, x0 - mx)), int(max(0, y0 - my))
+        self.x1, self.y1 = int(min(W, x1 + mx)), int(min(H, y1 + my))
+        rw, rh = self.x1 - self.x0, self.y1 - self.y0
+        self.scale = min(1.0, d.get("analysis_width", 960) / max(rw, rh))
+        self.size = (max(1, int(rw * self.scale)), max(1, int(rh * self.scale)))
+        self.zone_pts = ((P - [self.x0, self.y0]) * self.scale).astype(np.int32)
+
+    def crop(self, frame):
+        return cv2.resize(frame[self.y0:self.y1, self.x0:self.x1], self.size, interpolation=cv2.INTER_AREA)
+
+    def to_full(self, x, y):
+        return int(x / self.scale + self.x0), int(y / self.scale + self.y0)
+
+
+def draw(frame, view, watcher, dets, events=()):
+    """Draw zone, detections, and changed pixels on a full-size frame."""
+    out = frame.copy()
+    full_zone = np.array([view.to_full(x, y) for x, y in watcher.zone_pts], np.int32)
+    cv2.polylines(out, [full_zone], True, (0, 255, 255), 2)
+    roi = out[view.y0:view.y1, view.x0:view.x1]
+    mask = cv2.resize(watcher.changed, (roi.shape[1], roi.shape[0])) > 0
+    roi[mask] = (0.5 * roi[mask] + [0, 0, 127]).astype(np.uint8)
+    for d in dets:
+        (x1, y1), (x2, y2) = view.to_full(*d.box[:2]), view.to_full(*d.box[2:])
+        color = (255, 160, 0) if d.cls in VISITOR_CLASSES else (0, 200, 255)
+        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(out, d.name, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    for ev in events:
+        for x, y, w, h in ev.boxes:
+            (x, y), (x2, y2) = view.to_full(x, y), view.to_full(x + w, y + h)
+            w, h = x2 - x, y2 - y
+            pad = 10
+            cv2.rectangle(out, (x - pad, y - pad), (x + w + pad, y + h + pad), (0, 0, 255), 3)
+            cv2.putText(out, ev.kind.upper(), (x - pad, y - pad - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    return out
+
+
+def click_polygon(frame, title):
+    """Show a frame; the user clicks corners. Returns [[x, y], ...] as fractions, or None."""
+    scale = min(1.0, 1280 / frame.shape[1])
+    disp = cv2.resize(frame, None, fx=scale, fy=scale)
+    h, w = disp.shape[:2]
+    pts = []
+
+    def click(event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            pts.append([round(x / w, 4), round(y / h, 4)])
+
+    cv2.namedWindow(title)
+    cv2.setMouseCallback(title, click)
+    result = None
+    while True:
+        view = disp.copy()
+        p = (np.array(pts) * [w, h]).astype(np.int32) if pts else None
+        if p is not None:
+            cv2.polylines(view, [p], len(pts) > 2, (0, 255, 255), 2)
+            for q in p:
+                cv2.circle(view, tuple(int(v) for v in q), 5, (0, 0, 255), -1)
+        cv2.imshow(title, view)
+        k = cv2.waitKey(30) & 0xFF
+        if k in (13, 10) and len(pts) >= 3:
+            result = pts
+            break
+        if k in (ord("u"), ord("U")) and pts:
+            pts.pop()
+        if k == 27:
+            break
+    cv2.destroyAllWindows()
+    return result
+
+
+def setup_zone(cfg: dict, cfg_path: Path):
+    src = Source(cfg["camera"]["source"], 5)
+    print("Waiting for a frame from the camera...")
+    frame = None
+    for _ in range(300):
+        frame, _ = src.read()
+        if frame is not None:
+            break
+        time.sleep(0.1)
+    if frame is None:
+        raise SystemExit("No picture from the camera. Check camera.source in config.yaml.")
+    cv2.imwrite(str(cfg_path.parent / "zone_snapshot.jpg"), frame)
+    pts = click_polygon(frame, "Click the corners of the dump zone. Enter = save, U = undo, Esc = cancel")
+    if pts:
+        (cfg_path.parent / "zone.json").write_text(json.dumps({"polygon": pts}))
+        print("Saved zone.json:", pts)
+    else:
+        print("Cancelled")
+
+
+def setup_dumpster(cfg: dict, cfg_path: Path):
+    src = Source(cfg["camera"]["source"], 5)
+    print("Waiting for a frame from the camera...")
+    frame = None
+    for _ in range(300):
+        frame, _ = src.read()
+        if frame is not None:
+            break
+        time.sleep(0.1)
+    if frame is None:
+        raise SystemExit("No picture from the camera. Check camera.source in config.yaml.")
+    sam_model = cfg.get("dumpster", {}).get("sam_model", "sam2.1_b.pt")
+    result = None
+    if sam_model:
+        from setup_sam import setup_dumpster_sam
+        result = setup_dumpster_sam(frame, cfg_path.parent, sam_model, DumpsterCheck, click_polygon)
+    if result is None:
+        pts = click_polygon(frame, "Click the corners of the DUMPSTER. Enter = save, U = undo, Esc = cancel")
+        if not pts:
+            print("Cancelled")
+            return
+        (cfg_path.parent / "dumpster.json").write_text(json.dumps({"polygon": pts}))
+        for old in cfg_path.parent.glob("dumpster_ref_*.png"):
+            old.unlink()                     # new outline: old reference pictures no longer fit
+        mode = DumpsterCheck({}, cfg_path.parent).save_reference(frame)
+        print(f"Saved dumpster.json and the {mode}-light reference picture.")
+        result = "saved"
+    if result == "saved":
+        capture_other_light(cfg, cfg_path.parent, src, frame)
+
+
+def capture_other_light(cfg: dict, folder: Path, src, frame):
+    """Save the dumpster's reference picture for the other light too, by briefly switching
+    the camera between colour and infrared through its API (then back to Auto)."""
+    from alarms import ReolinkSiren
+    chk = DumpsterCheck({}, folder)
+    have = DumpsterCheck.light_mode(frame)
+    want = "night" if have == "day" else "day"
+    cam = cfg.get("alarms", {}).get("camera_siren", {})
+    if not cam.get("host") or not cam.get("password"):
+        print(f"The {want}-light picture will be learned automatically the first quiet time it is seen.")
+        return
+    print(f"Taking the {want}-light picture: switching the camera to "
+          f"{'infrared' if want == 'night' else 'colour'} for a few seconds. Keep out of view...")
+    api = ReolinkSiren(cam)
+    try:
+        api.set_day_night("Black&White" if want == "night" else "Color")
+        got = None
+        end = time.time() + 20
+        while time.time() < end:
+            time.sleep(1)
+            f, _ = src.read()
+            if f is not None and DumpsterCheck.light_mode(f) == want:
+                time.sleep(2)                      # let exposure settle
+                f2, _ = src.read()
+                got = f2 if f2 is not None else f
+                break
+        if got is None:
+            print(f"The camera did not switch; the {want}-light picture will be learned automatically.")
+        else:
+            chk.save_reference(got, want)
+            print(f"Saved the {want}-light reference picture.")
+    except Exception as e:
+        print(f"Could not switch the camera ({e}); the {want}-light picture will be learned automatically.")
+    finally:
+        try:
+            api.set_day_night("Auto")
+            print("Camera back to automatic day/night.")
+        except Exception as e:
+            print(f"WARNING: could not set the camera back to automatic day/night: {e}. "
+                  "Set Day/Night to Auto in the Reolink app.")
+
+
+def heartbeat(health: dict, src):
+    """Dead-man's switch: check in with a monitoring service (e.g. healthchecks.io) every few
+    minutes. If the PC, its power or its internet dies, the check-ins stop and the service
+    alerts you. A camera without video for 2+ minutes is reported as a failure."""
+    import requests
+    url = health["ping_url"].rstrip("/")
+    every = 60 * float(health.get("every_minutes", 5))
+    while True:
+        ok = src.age() < 120
+        try:
+            requests.get(url if ok else url + "/fail", timeout=10)
+        except Exception as e:
+            log.warning("Heartbeat ping failed: %s", e)
+        time.sleep(every)
+
+
+# ---------------------------------------------------------------- main loop
+def run(args, cfg):
+    cam, d = cfg["camera"], cfg["detection"]
+    fps = float(cam.get("process_fps", 5))
+    src = Source(args.source or cam["source"], fps)
+    events_dir = BASE / cfg.get("recording", {}).get("folder", "events")
+    events_dir.mkdir(parents=True, exist_ok=True)
+    alarms_on = (not src.is_file) or args.alarms
+    alarms = Alarms(cfg.get("alarms", {}), BASE) if alarms_on else None
+    detector = NoDetector() if args.no_ai else Detector(d)
+    cooldown = cfg.get("alarms", {}).get("cooldown_seconds", 300)
+    armed_spec = cfg.get("schedule", {}).get("armed_hours")
+
+    frame, t = None, None
+    while frame is None:
+        frame, t = src.read()
+        if frame is None:
+            if src.is_file:
+                raise SystemExit("Could not read the video file.")
+            time.sleep(0.2)
+    base_zone = [list(p) for p in cfg["zone"]["polygon"]]
+
+    def build(offset=(0.0, 0.0)):
+        """Zone (shifted by offset, fractions of the frame) -> fresh view, watcher, fixtures.
+        A fresh watcher re-learns the background from the next frame."""
+        poly = [[float(np.clip(x + offset[0], 0, 1)), float(np.clip(y + offset[1], 0, 1))]
+                for x, y in base_zone]
+        v = View(frame.shape, poly, d)
+        w_, h_ = v.size
+        return v, Watcher(d, (h_, w_), v.zone_pts), Fixtures(d), poly
+
+    view, watcher, fixtures, _ = build()
+    aw, ah = view.size
+    zone_offset = (0.0, 0.0)          # how far the zone currently follows the moved dumpster
+    recorder = Recorder(cfg.get("recording", {}), fps, events_dir,
+                        on_problem=(lambda msg: alarms.notice("DumpWatch recording problem", msg))
+                        if alarms else None)
+    last_cleanup = time.time()
+    debug = None
+    if args.debug_video:
+        debug = cv2.VideoWriter(args.debug_video, cv2.VideoWriter_fourcc(*"mp4v"), fps,
+                                (frame.shape[1], frame.shape[0]))
+    log_path = events_dir / "events.csv"
+    new_log = not log_path.exists()
+    logf = open(log_path, "a", newline="")
+    logw = csv.writer(logf)
+    if new_log:
+        logw.writerow(["time", "video_seconds", "event", "items", "person_or_vehicle_seen", "snapshot", "clip"])
+
+    dump_cfg = cfg.get("dumpster", {})
+    dumpster = DumpsterCheck(dump_cfg, BASE)
+    dumpster_alerts = DumpsterAlerts(dump_cfg)
+    follow_zone = bool(dump_cfg.get("zone_follows", True))
+    status = "in_place"
+    if dumpster.active:
+        log.info("Dumpster check on (%s light references: %s)", "/".join(dumpster.refs) or "no",
+                 "ok" if dumpster.refs else "will learn")
+    elif dumpster.enabled:
+        log.info("Dumpster check off: run  python dumpwatch.py --setup-dumpster  to mark the dumpster")
+    last_any_visitor = -1e9
+    last_alarm = -1e9
+    offline_alerted = False
+    n_frames, t0 = 0, time.time()
+    health = cfg.get("health", {})
+    if not src.is_file:
+        as_service = bool(os.environ.get("INVOCATION_ID"))      # set by systemd
+        if health.get("ping_url") and (as_service or not health.get("only_as_service", True)):
+            threading.Thread(target=heartbeat, args=(health, src), daemon=True).start()
+        if alarms and health.get("startup_notice", True):
+            alarms.notice("DumpWatch started", "Watching the camera. (You get this after every start "
+                          "or restart; several in a row means it keeps crashing.)")
+    log.info("Watching. Zone=%s  analysis=%dx%d  alarms=%s", cfg["zone"]["polygon"], aw, ah,
+             "on" if alarms_on else "off (test file)")
+    try:
+        while True:
+            loop_start = time.time()
+            if frame is None:
+                frame, t = src.read()
+            if frame is None:
+                if src.is_file:
+                    break
+                if src.age() > 120 and not offline_alerted and alarms:
+                    alarms.notice("DumpWatch camera offline", "No video for 2 minutes.")
+                    offline_alerted = True
+                time.sleep(0.1)
+                continue
+            offline_alerted = False
+
+            small = view.crop(frame)
+            blurred = cv2.GaussianBlur(small, (5, 5), 0)
+            dets, departed = fixtures.filter(detector(small), t)
+            for box in departed:
+                watcher.reset_region(box, blurred)
+            events = watcher.update(blurred, dets, t)
+
+            if any(d.cls in VISITOR_CLASSES for d in dets):
+                last_any_visitor = t
+            if dumpster.active:
+                quiet = t - last_any_visitor > dumpster_alerts.quiet_s
+                status = dumpster.update(frame, t, quiet)
+                change = dumpster_alerts.update(status, t, last_any_visitor)
+                if change and alarms:
+                    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    dsnap = events_dir / f"{stamp}_dumpster_{change}.jpg"
+                    cv2.imwrite(str(dsnap), dumpster.draw(frame.copy()), [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    if change == "misplaced":
+                        log.warning("DUMPSTER OUT OF PLACE: %s", dumpster.describe())
+                        moved = status == "moved"
+                        note = (" The dump zone now follows it. Tap 'Use as new spot' if it "
+                                "belongs there from now on.") if moved and follow_zone else ""
+                        alarms.dumpster(dsnap, dumpster.describe() + " Please check it." + note,
+                                        offer_new_spot=moved)
+                    else:
+                        log.info("Dumpster back in place")
+                        alarms.dumpster_back()
+                    logw.writerow([dt.datetime.now().isoformat(timespec="seconds"), f"{t:.1f}",
+                                   f"dumpster_{change}", "", "", dsnap.name, ""])
+                    logf.flush()
+                # Let the dump zone follow a dumpster that was left somewhere else
+                if follow_zone:
+                    want = zone_offset
+                    if change == "back":
+                        want = (0.0, 0.0)
+                    elif dumpster_alerts.alerted and status == "moved":
+                        want = (dumpster.offset[0] / frame.shape[1], dumpster.offset[1] / frame.shape[0])
+                    moved_far = np.hypot((want[0] - zone_offset[0]) * frame.shape[1],
+                                         (want[1] - zone_offset[1]) * frame.shape[0])
+                    if moved_far > dumpster.tolerance * dumpster.width_px(frame.shape):
+                        view, watcher, fixtures, _ = build(want)
+                        zone_offset = want
+                        log.info("Dump zone %s", "back at its normal place" if want == (0.0, 0.0)
+                                 else f"follows the dumpster (shift {want[0]:+.3f}, {want[1]:+.3f})")
+                # Phone button "Use as new spot": make the current position permanent
+                while alarms and not alarms.commands.empty():
+                    if alarms.commands.get() != "dumpster_accept":
+                        continue
+                    if status != "moved":
+                        alarms.notice("Dumpster spot NOT changed",
+                                      "It is not seen at a new position right now (back home, or not visible).")
+                        continue
+                    off = (dumpster.offset[0] / frame.shape[1], dumpster.offset[1] / frame.shape[0])
+                    dumpster.poly = [[round(x + off[0], 4), round(y + off[1], 4)] for x, y in dumpster.poly]
+                    (BASE / "dumpster.json").write_text(json.dumps({"polygon": dumpster.poly}))
+                    base_zone = [[round(float(np.clip(x + off[0], 0, 1)), 4),
+                                  round(float(np.clip(y + off[1], 0, 1)), 4)] for x, y in base_zone]
+                    (BASE / "zone.json").write_text(json.dumps({"polygon": base_zone}))
+                    cfg["zone"]["polygon"] = base_zone
+                    view, watcher, fixtures, _ = build()
+                    zone_offset = (0.0, 0.0)
+                    dumpster.reset()
+                    dumpster_alerts.reset()
+                    log.info("New dumpster spot saved (dumpster.json, zone.json)")
+                    alarms.notice("New dumpster spot saved",
+                                  "This is now the dumpster's normal place, and the dump zone moved with it.")
+
+                # The dumpster moving (or just having moved) is not dumping
+                if events and dumpster_alerts.recently_moved(t):
+                    outlines = dumpster.outlines(frame.shape, t, dumpster_alerts.ignore_after_s)
+                    kept = []
+                    for ev in events:
+                        full = [(*view.to_full(x, y), *view.to_full(x + w, y + h)) for x, y, w, h in ev.boxes]
+                        if ev.kind == "dumping" and all(_share_in_polygons(b, outlines) > 0.3 for b in full):
+                            log.info("Change where the dumpster is/was: dumpster moved, not dumping")
+                            continue
+                        kept.append(ev)
+                    events = kept
+
+            fired = []
+            for ev in events:
+                if not src.is_file and not is_armed(armed_spec):
+                    log.info("%s seen outside armed hours, ignored", ev.kind)
+                    continue
+                if ev.kind == "dumping":
+                    if t - last_alarm < cooldown:
+                        log.info("Dumping seen again during cooldown, no new alarm")
+                        continue
+                    last_alarm = t
+                fired.append(ev)
+                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                name = f"{stamp}_{ev.kind}"
+                snap = events_dir / f"{name}.jpg"
+                if not cv2.imwrite(str(snap), draw(frame, view, watcher, dets, [ev]),
+                                   [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                    log.error("Could not save snapshot %s", snap)
+                    snap = None
+                before = recorder.recent() if ev.kind == "dumping" else []
+                clip = recorder.start(name, t, frame.shape)
+                items = ", ".join(ev.labels) or "unknown object"
+                detail = f"{ev.kind.capitalize()} at {dt.datetime.now():%I:%M %p}. Item: {items}."
+                log.warning("%s  items=%s  video_t=%.1fs  snapshot=%s", ev.kind.upper(), items, t,
+                            snap.name if snap else "-")
+                logw.writerow([dt.datetime.now().isoformat(timespec="seconds"), f"{t:.1f}", ev.kind, items,
+                               ev.visitor_seen, snap.name if snap else "", clip.name])
+                logf.flush()
+                if alarms:
+                    if ev.kind == "dumping":
+                        alarms.dumping(snap, detail, ev.visitor_seen)
+                        if before and alarms.wants_video():
+                            threading.Thread(target=send_quick_clip, daemon=True,
+                                             args=(alarms, before, recorder.measured_fps(before, fps),
+                                                   events_dir / f"{name}_phone.mp4")).start()
+                    else:
+                        alarms.warning(snap, detail)
+
+            recorder.add(frame, t)
+            if time.time() - last_cleanup > 3600:
+                recorder.cleanup()
+                last_cleanup = time.time()
+            if debug is not None or args.show:
+                annotated = dumpster.draw(draw(frame, view, watcher, dets, fired))
+                if debug is not None:
+                    debug.write(annotated)
+                if args.show:
+                    cv2.imshow("DumpWatch (q to quit)", cv2.resize(annotated, None, fx=0.6, fy=0.6))
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
+
+            n_frames += 1
+            if n_frames % 500 == 0:
+                log.info("Running at %.1f frames/sec", n_frames / (time.time() - t0))
+            frame = None
+            if not src.is_file:                     # pace live streams to process_fps
+                time.sleep(max(0.0, 1 / fps - (time.time() - loop_start)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        recorder.close()
+        if debug is not None:
+            debug.release()
+        logf.close()
+        cv2.destroyAllWindows()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="DumpWatch - illegal dumping detector")
+    ap.add_argument("--config", default=str(BASE / "config.yaml"))
+    ap.add_argument("--source", help="override camera.source (RTSP URL, webcam number, or video file)")
+    ap.add_argument("--setup-zone", action="store_true", help="click the dump zone on a camera snapshot")
+    ap.add_argument("--setup-dumpster", action="store_true", help="click the corners of the dumpster")
+    ap.add_argument("--show", action="store_true", help="show a live preview window")
+    ap.add_argument("--debug-video", help="write an annotated video to this path")
+    ap.add_argument("--no-ai", action="store_true", help="skip the AI model (change detection only)")
+    ap.add_argument("--alarms", action="store_true", help="fire real alarms even when testing on a file")
+    ap.add_argument("--test-alarms", action="store_true", help="fire each alarm once and exit")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(), logging.FileHandler(BASE / "dumpwatch.log")])
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path)
+    if args.setup_zone:
+        if args.source:
+            cfg["camera"]["source"] = args.source
+        return setup_zone(cfg, cfg_path)
+    if args.setup_dumpster:
+        if args.source:
+            cfg["camera"]["source"] = args.source
+        setup_dumpster(cfg, cfg_path)
+        # Skip Python's normal shutdown: with the SAM model (PyTorch) and OpenCV windows both
+        # loaded it can crash on exit ("segmentation fault") after everything is saved.
+        cv2.destroyAllWindows()
+        cv2.waitKey(1)
+        logging.shutdown()
+        sys.stdout.flush()
+        os._exit(0)
+    if args.test_alarms:
+        a = Alarms(cfg.get("alarms", {}), BASE)
+        a.dumping(None, "This is a DumpWatch test alarm.")
+        time.sleep(30)
+        return
+    run(args, cfg)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,129 @@
+# Copy to config.yaml and fill in the secrets (camera password, ntfy topics, healthchecks URL).
+# config.yaml itself is not in git; the real one lives on the PC (~/dumpwatch/config.yaml).
+# DumpWatch configuration
+camera:
+  # Wyze native RTSP (Wyze app > camera > Settings > Advanced Settings > RTSP) looks like:
+  #   rtsp://USER:PASSWORD@192.168.1.50/live
+  # docker-wyze-bridge looks like:  rtsp://localhost:8554/your-camera-name
+  # A USB webcam is 0, a recorded video file is its path (handy for testing).
+  # Reolink Elite Floodlight WiFi, main stream 4608x1728 H.265.
+  # Sub stream (1536x576 H.264, lighter): .../h264Preview_01_sub
+  # CAMERA-IP: the camera's address on the local network (reserve it in the router if you can).
+  source: "rtsp://admin:PASSWORD@CAMERA-IP:554/h265Preview_01_main"   # '@' in password written as %40
+  # Wyze Cam v3 (native RTSP): rtsps://USER:PASSWORD@CAMERA-IP:322/stream0
+  process_fps: 8            # frames analysed per second (also the clip frame rate)
+
+zone:
+  # Area where dumping happens, as fractions of the picture (0-1).
+  # Easiest: run  python dumpwatch.py --setup-zone  and click the corners;
+  # that saves zone.json, which overrides this.
+  polygon: [[0.10, 0.50], [0.90, 0.50], [0.90, 0.95], [0.10, 0.95]]
+
+detection:
+  model: yolo11s.pt         # yolo11n.pt = faster/weaker, yolo11m.pt = stronger/slower
+  device: null              # null = auto, "mps" = Apple Silicon, 0 = NVIDIA GPU, "cpu"
+  openvino: true            # run the model with OpenVINO (CPU): ~2.5x faster on the PC. Converted
+                            # once to <model>_openvino_model/; PyTorch is used if that fails
+  image_size: 960           # AI input size; bigger finds small/far people better but is slower
+  zone_margin: 0.6          # extra area around the zone that is also analysed (people walking up)
+  analysis_width: 960       # the zone area is cropped and zoomed to at most this size
+  confidence: 0.35
+  min_object_size: 0.003    # smallest dumped item, as a fraction of the dump zone's area
+                            # (0.003 ~ the chair in your test clip; raise it if leaves or litter cause alarms)
+  persist_seconds: 5        # a new object must sit still this long before it counts
+                            # (8 until 2026-12-02; 5 = alerts ~3 s sooner, aimed at furniture/mattresses)
+  diff_threshold: 30        # pixel brightness change that counts as "different" (raise if false alarms at night)
+  lighting_change: 0.5      # if this share of the zone changes at once, treat it as lighting, not dumping
+  require_visitor: false    # true = only alarm if a person/vehicle was seen in the last 5 minutes
+  warn_after_seconds: 0     # person/vehicle in the zone this long -> spoken warning + floodlight.
+                            # Keep 0 (off) at a dumpster residents use, or set high (e.g. 90)
+
+dumpster:                   # "dumpster not in its place" check. Mark it first:
+                            #   python dumpwatch.py --setup-dumpster
+  enabled: true
+  sam_model: sam2.1_b.pt    # AI that outlines the dumpster from one click during --setup-dumpster
+                            # (null = click the corners by hand instead)
+  misplaced_minutes: 10     # out of place this long (with nobody around) -> mild alert
+  quiet_seconds: 120        # ...and no person or vehicle (garbage truck) seen for this long
+  move_tolerance: 0.15      # a shift up to this share of its width still counts as in place
+                            # (outline is in dumpster.json, made by --setup-dumpster)
+  match_threshold: 0.45     # how alike it must look to count as found (lower = more forgiving)
+  search_margin: 1.0        # how far around its spot to look, in dumpster widths
+  zone_follows: true        # when it is left somewhere else, the dump zone moves with it
+                            # (the alert also gets a "Use as new spot" button)
+  ignore_dumping_minutes: 15  # after it moves, changes where it is/was are not called dumping
+
+dashboard:                  # web page for the people who look after the dumpster (dashboard/app.py)
+  port: 8090                # on 127.0.0.1 only; Cloudflare Tunnel publishes it (e.g. watch.your-domain.example)
+  # Cloudflare Access (Zero Trust) signs people in by email code. Copy these from Zero Trust:
+  access_team_domain: null  # e.g. yourteam.cloudflareaccess.com  (Settings > Custom Pages / team domain)
+  access_aud: null          # Access > Applications > (the app) > Overview > Application Audience (AUD) Tag
+  emails:                   # who may use it (keep the same list in the Access policy)
+    - you@example.com
+
+health:                     # know when the DumpWatch PC itself is down
+  ping_url: https://hc-ping.com/YOUR-CHECK-UUID   # one check for the PC
+                            # (healthchecks.io: period 5 min, grace 10 min).
+                            # Checked in every few minutes; if check-ins stop (PC off, no power,
+                            # no internet) or the camera has no video, healthchecks.io alerts you.
+  every_minutes: 5
+  only_as_service: true     # ping only when run by the systemd service (the PC), not from test
+                            # runs on the Mac, so stopping a test run doesn't raise a "down" alert
+  startup_notice: true      # phone note "DumpWatch started" after every (re)start
+
+schedule:
+  armed_hours: null         # null = always armed, or e.g. "20:00-06:00"
+
+alarms:
+  cooldown_seconds: 300     # minimum gap between dumping alarms
+
+  push:                     # free phone alerts via the ntfy app (iOS / Android)
+    enabled: true
+    server: https://ntfy.sh
+    topic: dumpwatch-CHANGE-ME   # anyone who knows the topic can read it
+    token: null             # access token if you use a protected ntfy server
+    command_topic: dumpwatch-cmd-CHANGE-ME   # private topic the "Sound siren" button posts to; keep it secret
+    quick_clip: true        # right after a dumping alert, send the seconds before it (the drop) as a
+                            # short phone video (~1-2 MB, arrives a few seconds after the photo)
+    live_view_url: null     # optional "Live view" button on dumping alerts. Reolink has no official
+                            # link into its app (iOS removed it); put one here if you find one that works
+
+  siren:                    # plays through the computer's speakers (connect an outdoor speaker)
+    enabled: false            # computer speakers; off 2026-12-01 in favour of the camera siren
+    sound_file: sounds/siren.wav      # generated automatically if missing
+    repeat: 2
+    dumping_message: "Illegal dumping detected. You have been recorded. Remove your items now."
+    warning_message: "Warning. This area is under video surveillance. Dumping is illegal and will be reported."
+
+  camera_siren:             # the Reolink camera's own siren, at the dumpster
+    mode: ask               # ask  = phone alert has a "Sound siren" button; you decide
+                            # auto = sounds by itself on every dumping alarm
+                            # off  = never
+    host: CAMERA-IP         # camera IP (same as in camera.source)
+    username: admin
+    password: "CAMERA-PASSWORD"
+    times: 1                # how many siren cycles each time
+    # mode auto only:
+    require_person: true    # only sound if a person or vehicle was seen in the 5 min before
+    hours: null             # only sound in these hours, e.g. "21:00-07:00"; null = any time
+
+  floodlight:
+    enabled: false
+    # Wyze Floodlight Pro: use type "webhook" with an IFTTT Webhooks URL whose applet
+    # turns on the Wyze light/siren (or a Wyze Automation started by IFTTT).
+    type: kasa              # "kasa" (TP-Link Kasa/Tapo smart plug) or "webhook"
+    host: 192.168.1.60      # kasa plug IP address
+    username: null          # TP-Link account, needed by some newer plugs
+    password: null
+    on_url: null            # webhook: URL to call to turn on (Shelly, Home Assistant, IFTTT...)
+    off_url: null
+    on_seconds: 120
+
+recording:
+  folder: events
+  pre_seconds: 15           # video kept from before the event
+  post_seconds: 45          # video kept after the event
+  max_width: 2560           # clips are shrunk to this width (camera is 4608): ~10 MB a minute
+  quality_crf: 26           # H.264 quality: lower = sharper and bigger (23 ~ 1.7x size)
+  warn_mb: 50               # log a warning if a clip is bigger than this
+  keep_days: 90             # delete snapshots/clips older than this (events.csv is kept); null = never
