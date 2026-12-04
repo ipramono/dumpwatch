@@ -73,8 +73,40 @@ class Event:
 
 
 # ---------------------------------------------------------------- video input
+class BrokenFrames:
+    """Spots a picture the decoder could only half rebuild after lost Wi-Fi packets: a big part of
+    it turns flat (white or gray) all at once, and can stay so for minutes. Such a picture once looked
+    like a large object in the zone. The picture is cut into blocks; it is broken when many blocks
+    that had detail in the last good frame are suddenly flat. Sky, night and fog are flat in both."""
+    BLOCK_STD = 2.0        # a block flatter than this (0-255 gray) has no detail
+    MAX_NEW_FLAT = 0.2     # broken when more than this share of blocks lost all detail
+
+    def __init__(self):
+        self.flat = None
+
+    @staticmethod
+    def _flat(frame):
+        g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (192, 72), interpolation=cv2.INTER_AREA)
+        return g.reshape(9, 8, 24, 8).std(axis=(1, 3)) < BrokenFrames.BLOCK_STD
+
+    def broken(self, frame):
+        flat = self._flat(frame)
+        if self.flat is not None and (flat & ~self.flat).mean() > self.MAX_NEW_FLAT:
+            return True
+        self.flat = flat
+        return False
+
+    def accept_next(self):
+        self.flat = None
+
+
 class Source:
-    """Reads a camera (RTSP/USB) in a background thread, or a video file frame by frame."""
+    """Reads a camera (RTSP/USB) in a background thread, or a video file frame by frame.
+    Live: the first seconds after (re)connecting are skipped, and so are broken frames. A picture
+    broken for BROKEN_RECONNECT_S makes it reconnect, which brings a clean picture; if it still looks
+    broken right after that, the change is real (e.g. a bright light) and is accepted."""
+    SKIP_AFTER_CONNECT_S = 3.0
+    BROKEN_RECONNECT_S = 5.0
 
     def __init__(self, src, fps: float):
         self.src = int(src) if str(src).isdigit() else str(src)
@@ -90,6 +122,8 @@ class Source:
             self._frame = None
             self._stamp = 0.0
             self._lock = threading.Lock()
+            self._check = BrokenFrames()
+            self._retried = False
             threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -104,13 +138,33 @@ class Source:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             log.info("Camera connected")
             backoff = 2
+            connected, skipped, last_note, bad_since = time.time(), 0, 0.0, None
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     log.warning("Camera stream dropped, reconnecting")
                     break
+                now = time.time()
+                if now - connected < self.SKIP_AFTER_CONNECT_S:
+                    continue
+                if self._check.broken(frame):
+                    skipped += 1
+                    bad_since = bad_since or now
+                    if now - last_note > 60:
+                        log.warning("Skipped %d broken video frame(s) (weak Wi-Fi?)", skipped)
+                        skipped, last_note = 0, now
+                    if now - bad_since < self.BROKEN_RECONNECT_S:
+                        continue
+                    if not self._retried:
+                        log.warning("Picture broken for %ds, reconnecting for a clean one", self.BROKEN_RECONNECT_S)
+                        self._retried = True
+                        break
+                    log.info("Picture still changed after reconnecting: accepting it as real")
+                    self._check.accept_next()
+                    self._check.broken(frame)
+                bad_since, self._retried = None, False
                 with self._lock:
-                    self._frame, self._stamp = frame, time.time()
+                    self._frame, self._stamp = frame, now
             cap.release()
             time.sleep(1)
 

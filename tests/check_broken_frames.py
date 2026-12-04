@@ -1,0 +1,142 @@
+"""Broken-picture safeguard in the live camera reader (Source + BrokenFrames), on made-up pictures.
+
+After lost Wi-Fi packets the decoder can leave part of the picture flat white for minutes; DumpWatch
+once took that for a large object in the zone. Checks that such frames never reach the watcher, that
+the reader reconnects for a clean picture, that a real lasting change is accepted after one retry,
+and that sky/night (flat in every frame) pass.  Run:  python tests/check_broken_frames.py
+"""
+import sys
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import dumpwatch as dw  # noqa: E402
+
+H, W = 432, 1152
+rng = np.random.default_rng(1)
+SCENE = cv2.GaussianBlur(rng.integers(0, 255, (H, W, 3), dtype=np.uint8), (5, 5), 0)
+SCENE[: H // 8] = 235                      # flat overcast sky, in every frame
+BROKEN = SCENE.copy()
+BROKEN[:, W // 2:] = 250                   # right half flat white, like the 2026-12-04 event
+DARK = (SCENE * 0.04).astype(np.uint8)     # night: very dark, little detail
+LIGHT = SCENE.copy()
+LIGHT[H // 3:, : W // 2] = 255             # a real change: part of the picture blown out by a light
+
+
+class Clock:
+    """Fake time: each camera frame is 0.1 s; sleeping costs nothing."""
+    def __init__(self):
+        self.t = 1000.0
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def run(connections):
+    """connections: one list of frames per camera connection. Returns (published frames, log)."""
+    clock, conns, published, logs, done = Clock(), list(connections), [], [], threading.Event()
+
+    class FakeCap:
+        def __init__(self, _src):
+            self.frames = list(conns.pop(0)) if conns else None
+
+        def isOpened(self):
+            if self.frames is None:
+                done.set()
+                threading.Event().wait()       # no more connections: park the reader thread
+            return True
+
+        def set(self, *_):
+            pass
+
+        def read(self):
+            clock.t += 0.1
+            if not self.frames:
+                return False, None
+            return True, self.frames.pop(0)
+
+        def release(self):
+            pass
+
+    class Log:
+        def info(self, msg, *a):
+            logs.append(msg % a)
+        warning = info
+
+    dw.cv2.VideoCapture, dw.time, dw.log = FakeCap, clock, Log()
+    src = dw.Source.__new__(dw.Source)
+    src.src, src.is_file, src.fps = "rtsp://fake", False, 8
+    src._frame, src._stamp, src._lock = None, 0.0, threading.Lock()
+    src._check, src._retried = dw.BrokenFrames(), False
+    orig_lock = src._lock
+
+    class Spy:
+        def __enter__(self):
+            orig_lock.acquire()
+
+        def __exit__(self, *a):
+            published.append(src._frame)
+            orig_lock.release()
+    src._lock = Spy()
+    threading.Thread(target=src._reader, daemon=True).start()
+    done.wait(10)
+    return [f for f in published if f is not None], logs
+
+
+def same(a, b):
+    return a is not None and np.array_equal(a, b)
+
+
+fails = 0
+
+
+def check(name, ok, detail=""):
+    global fails
+    fails += not ok
+    print(("ok  " if ok else "FAIL") + f"  {name}" + (f"  ({detail})" if detail and not ok else ""))
+
+
+# 1. Good picture, then the right half breaks for minutes; reconnecting brings a clean picture
+pub, logs = run([[SCENE] * 60 + [BROKEN] * 600, [SCENE] * 60])
+check("no broken frame reaches the watcher", not any(same(f, BROKEN) for f in pub))
+check("reconnects for a clean picture", any("reconnecting for a clean one" in m for m in logs), logs)
+check("clean frames keep coming after reconnecting", sum(same(f, SCENE) for f in pub) > 50)
+
+# 2. First seconds after connecting are skipped (a half-received first picture)
+pub, logs = run([[BROKEN] * 20 + [SCENE] * 40])
+check("frames from the first 3 s after connecting are skipped", 29 <= len(pub) <= 31 and same(pub[0], SCENE),
+      f"{len(pub)} published")
+
+# 3. A real lasting change (still there after reconnecting) is accepted, not hidden forever
+pub, logs = run([[SCENE] * 60 + [LIGHT] * 80, [LIGHT] * 120])
+check("real lasting change accepted after one retry", any(same(f, LIGHT) for f in pub),
+      "; ".join(logs[-3:]))
+check("...and said so in the log", any("accepting it as real" in m for m in logs))
+
+# 4. Night (dark, flat) and the flat sky never count as broken
+b = dw.BrokenFrames()
+check("flat sky in every frame passes", not b.broken(SCENE) and not b.broken(SCENE))
+b = dw.BrokenFrames()
+b.broken(DARK)
+check("night after night passes", not b.broken(DARK))
+b = dw.BrokenFrames()
+b.broken(SCENE)
+check("broken frame after a good one is caught", b.broken(BROKEN))
+
+# 5. Cost on a full camera frame (the reader runs at the camera's 10 fps)
+import time as _t  # noqa: E402
+big = cv2.resize(SCENE, (4608, 1728))
+t0 = _t.perf_counter()
+for _ in range(10):
+    dw.BrokenFrames._flat(big)
+ms = (_t.perf_counter() - t0) / 10 * 1000
+check(f"check is cheap ({ms:.0f} ms per 4608x1728 frame)", ms < 40)
+
+print("ALL OK" if not fails else f"{fails} FAILED")
+sys.exit(1 if fails else 0)

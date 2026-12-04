@@ -53,6 +53,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
    measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
    No reliable Reolink app deep link exists; push.live_view_url is optional.
+7. Broken pictures (Wi-Fi packet loss leaves part of the frame flat white/gray, sometimes for minutes;
+   one caused a false alarm on 2026-12-04) are skipped in Source; after 5 s broken it reconnects for a
+   clean picture; if still changed after that, it is accepted as real. First 3 s after connecting skipped.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
    means a lighting change, and the background is reset.
 
@@ -95,3 +98,4 @@ python dumpwatch.py --source clip.mp4 --debug-video out.mp4   # offline test, al
 python tests/check_dumpster.py   # dumpster in-place/moved/missing logic on made-up pictures
 python tests/check_zone_follow.py   # real watch loop on a made-up video: dumpster moved/left/returned, zone follows
 python tests/check_media.py   # clip/snapshot/phone-photo checks at full camera size; run after media changes
+python tests/check_broken_frames.py   # broken-picture safeguard (half-white frames after lost Wi-Fi packets)
