@@ -81,6 +81,53 @@ class Event:
 
 
 # ---------------------------------------------------------------- video input
+class PhotoCheck:
+    """Before a dumping alert: is the object really there? The camera's still photo (one complete
+    JPEG, never half broken like the video) is compared with the video at the spot. Same picture
+    there -> real, alert. Different -> the video was broken (lost Wi-Fi data), no alert.
+    A person or vehicle at the spot in the photo -> alert (someone may stand in front of the item).
+    No photo from the camera -> alert anyway, so real dumping is never dropped."""
+    MATCH = 0.5        # shapes match above this correlation
+    FLAT = 4.0         # a region with less detail (std, 0-255 gray) is compared by brightness
+    MAX_DIFF = 25      # ...and matches when the brightness differs less than this
+
+    def __init__(self, fetch, detector=None):
+        self.fetch, self.detector = fetch, detector
+        self.photo = None              # the last camera photo, full size
+
+    @classmethod
+    def same(cls, a, b) -> bool:
+        a = cv2.resize(cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
+        b = cv2.resize(cv2.cvtColor(b, cv2.COLOR_BGR2GRAY), (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if a.std() < cls.FLAT or b.std() < cls.FLAT:
+            return a.std() < cls.FLAT and b.std() < cls.FLAT and abs(a.mean() - b.mean()) < cls.MAX_DIFF
+        return float(((a - a.mean()) * (b - b.mean())).mean() / (a.std() * b.std())) >= cls.MATCH
+
+    def confirms(self, view, frame, boxes):
+        """boxes in analysis pixels (view). Returns (alert?, reason for the log)."""
+        try:
+            photo = cv2.imdecode(np.frombuffer(self.fetch(), np.uint8), cv2.IMREAD_COLOR)
+        except Exception as e:
+            return True, f"no photo from the camera ({e.__class__.__name__}), alerting anyway"
+        if photo is None:
+            return True, "camera photo unreadable, alerting anyway"
+        if photo.shape[:2] != frame.shape[:2]:
+            photo = cv2.resize(photo, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+        self.photo = photo
+        vid, pic = view.crop(frame), view.crop(photo)
+        if self.detector is not None:
+            for d in self.detector(pic):
+                if d.cls in VISITOR_CLASSES and any(
+                        d.box[0] < x + w and x < d.box[2] and d.box[1] < y + h and y < d.box[3]
+                        for x, y, w, h in boxes):
+                    return True, f"{d.name} at the spot in the camera photo"
+        for x, y, w, h in boxes:
+            x, y, w, h = max(0, x), max(0, y), max(2, w), max(2, h)
+            if self.same(vid[y:y + h, x:x + w], pic[y:y + h, x:x + w]):
+                return True, "the object is also in the camera photo"
+        return False, "the camera photo shows nothing there: the video was broken"
+
+
 def hide_password(url: str) -> str:
     """rtsp://user:password@host/... -> rtsp://user:***@host/... (for log messages)."""
     return re.sub(r"(://[^:/@]*:)[^@]*@", r"\1***@", url)
@@ -1177,6 +1224,11 @@ def run(args, cfg):
     alarms = Alarms(cfg.get("alarms", {}), BASE) if alarms_on else None
     detector = NoDetector() if args.no_ai else Detector(d)
     cooldown = cfg.get("alarms", {}).get("cooldown_seconds", 300)
+    photo_check = None
+    cam_api = cfg.get("alarms", {}).get("camera_siren", {})
+    if not src.is_file and cam_api.get("host") and cam_api.get("password"):
+        from alarms import ReolinkSiren
+        photo_check = PhotoCheck(ReolinkSiren(cam_api).snap, detector)
     armed_spec = cfg.get("schedule", {}).get("armed_hours")
 
     frame, t = None, None
@@ -1342,6 +1394,15 @@ def run(args, cfg):
                     if t - last_alarm < cooldown:
                         log.info("Dumping seen again during cooldown, no new alarm")
                         continue
+                    if photo_check:
+                        ok, why = photo_check.confirms(view, frame, ev.boxes)
+                        log.info("Photo check: %s", why)
+                        if not ok:
+                            log.warning("No alert: %s", why)
+                            # the clean photo becomes the background, so the broken picture is forgotten
+                            clean = cv2.GaussianBlur(view.crop(photo_check.photo), (5, 5), 0)
+                            watcher.reset_region((0, 0, *view.size), clean)
+                            continue
                     last_alarm = t
                 fired.append(ev)
                 stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")

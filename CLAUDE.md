@@ -59,6 +59,10 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    broken too). Backup: BrokenFrames picture check (8x8 blocks vs last good frame; lighting passes).
    Broken 5 s -> reconnect; picture check finds no clean picture for 90 s -> new normal. Without PyAV,
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
+8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one
+   complete JPEG, ~4 s) is compared with the video at the object's spot. Match -> alert; no match -> the
+   video was broken, no alert, and the photo becomes the background. Person/vehicle at the spot in the
+   photo, or no photo -> alert anyway. Live check 2026-12-04: photo and video same size, 367/368 spots match.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
    means a lighting change, and the background is reset.
 
@@ -101,4 +105,5 @@ python dumpwatch.py --source clip.mp4 --debug-video out.mp4   # offline test, al
 python tests/check_dumpster.py   # dumpster in-place/moved/missing logic on made-up pictures
 python tests/check_zone_follow.py   # real watch loop on a made-up video: dumpster moved/left/returned, zone follows
 python tests/check_media.py   # clip/snapshot/phone-photo checks at full camera size; run after media changes
+python tests/check_photo_check.py   # photo check before alerts: real objects alert, broken video does not
 python tests/check_broken_frames.py   # broken-picture safeguard (half-white frames after lost Wi-Fi packets)

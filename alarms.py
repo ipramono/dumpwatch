@@ -1,6 +1,7 @@
 """Alarm outputs for DumpWatch: phone push, siren/voice, floodlight."""
 import asyncio
 import json
+import os
 import queue
 import time
 import datetime as dt
@@ -111,6 +112,18 @@ class ReolinkSiren:
         self._session(lambda tok: self._call(
             "AudioAlarmPlay", {"alarm_mode": "times", "manual_switch": 0,
                                "times": self.times, "channel": 0}, tok))
+
+    def snap(self) -> bytes:
+        """A still photo (JPEG) from the camera. It comes as one complete file, so unlike the video
+        stream it cannot arrive half broken."""
+        def go(tok):
+            r = requests.get(self.url, params={"cmd": "Snap", "channel": 0, "rs": os.urandom(5).hex(),
+                                               "token": tok}, verify=False, timeout=10)
+            r.raise_for_status()
+            if not r.headers.get("Content-Type", "").startswith("image/"):
+                raise RuntimeError("the camera sent no picture")
+            return r.content
+        return self._session(go)
 
     def set_day_night(self, mode: str):
         """mode: "Auto", "Color" or "Black&White" (infrared)."""
