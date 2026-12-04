@@ -16,6 +16,7 @@ Usage:
 """
 import os
 import queue
+import re
 
 # rtsp_transport tcp: steadier RTSP. timeout: give up on a dead camera after 10 s (microseconds).
 # tls_verify 0: Wyze's rtsps certificate is self-signed for the name "RTSP Server", which FFmpeg
@@ -25,6 +26,13 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
                       "rtsp_transport;tcp|timeout;10000000|tls_verify;0")
 
 import argparse
+try:
+    import av            # decodes the camera stream and tells when video data was lost
+    import av.logging
+    av.logging.set_level(av.logging.WARNING)
+    av.logging.set_skip_repeated(False)
+except ImportError:      # without it, OpenCV reads the camera and only the picture check is used
+    av = None
 import collections
 import csv
 import datetime as dt
@@ -73,6 +81,11 @@ class Event:
 
 
 # ---------------------------------------------------------------- video input
+def hide_password(url: str) -> str:
+    """rtsp://user:password@host/... -> rtsp://user:***@host/... (for log messages)."""
+    return re.sub(r"(://[^:/@]*:)[^@]*@", r"\1***@", url)
+
+
 class BrokenFrames:
     """Spots a picture the decoder could only partly rebuild after lost Wi-Fi packets. The broken
     part turns flat white/gray or fills with a repeating gray pattern, and can stay so for minutes;
@@ -113,10 +126,14 @@ class BrokenFrames:
 
 class Source:
     """Reads a camera (RTSP/USB) in a background thread, or a video file frame by frame.
-    Live: the first seconds after each (re)connect are skipped, and so are broken frames. While the
-    picture stays broken it reconnects (a new connection starts with a complete picture). Only if no
-    good picture comes for GIVE_UP_S is the changed picture taken as the new normal (e.g. the camera
-    was knocked), so a wrong reference can never stick."""
+    Live, broken frames are never passed on. Two checks:
+    1. The decoder (PyAV): when it reports lost video data, every frame is skipped until a keyframe
+       (complete picture, every ~2 s) decodes without any complaint. Lost data shows as white areas,
+       gray patterns or smears, whatever it looks like. Even keyframes can arrive broken.
+    2. BrokenFrames, a picture check, as a backup for what the decoder does not report.
+    The first seconds after each (re)connect are skipped. While the picture stays broken it
+    reconnects. Only if the picture check finds no clean picture for GIVE_UP_S is the changed
+    picture taken as the new normal (e.g. the camera was knocked), so a wrong reference can't stick."""
     SKIP_AFTER_CONNECT_S = 3.0
     BROKEN_RECONNECT_S = 5.0
     GIVE_UP_S = 90.0
@@ -139,45 +156,92 @@ class Source:
             self._bad_since = None
             threading.Thread(target=self._reader, daemon=True).start()
 
+    def _connect(self):
+        """Opens the camera. Returns an iterator of (frame, clean) for this connection; clean=False
+        (frame None) means the decoder lost data and the picture may be broken."""
+        if av is not None and isinstance(self.src, str) and "://" in self.src:
+            c = av.open(self.src, timeout=10,
+                        options={"rtsp_transport": "tcp", "timeout": "10000000", "tls_verify": "0"})
+            return self._av_frames(c)
+        cap = cv2.VideoCapture(self.src)
+        if not cap.isOpened():
+            raise OSError("camera did not open")
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        def frames():
+            try:
+                while True:
+                    ok, f = cap.read()
+                    if not ok:
+                        return
+                    yield f, True
+            finally:
+                cap.release()
+        return frames()
+
+    @staticmethod
+    def _av_frames(c):
+        stream, waiting = c.streams.video[0], True      # trust nothing before the first clean keyframe
+        try:
+            with av.logging.Capture(local=False) as logs:
+                for pkt in c.demux(stream):
+                    try:
+                        frames = pkt.decode()
+                    except av.error.InvalidDataError:
+                        frames, logs[:] = [], [(0, "decoder", "undecodable packet")]
+                    trouble = any(not (name or "").startswith(("rtsp", "tcp", "tls")) for _, name, _ in logs)
+                    logs.clear()
+                    waiting = waiting or trouble
+                    for f in frames:
+                        if f.key_frame and not trouble:
+                            waiting = False
+                        yield (None, False) if waiting else (f.to_ndarray(format="bgr24"), True)
+        finally:
+            c.close()
+
     def _reader(self):
         backoff = 2
         while True:
-            cap = cv2.VideoCapture(self.src)
-            if not cap.isOpened():
-                log.warning("Cannot open camera %s, retrying in %ss", self.src, backoff)
+            try:
+                frames = self._connect()
+            except Exception as e:
+                log.warning("Cannot open camera %s (%s), retrying in %ss", hide_password(str(self.src)),
+                            e.__class__.__name__, backoff)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
                 continue
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             log.info("Camera connected")
             backoff = 2
-            connected, skipped, last_note = time.time(), 0, 0.0
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    log.warning("Camera stream dropped, reconnecting")
-                    break
-                now = time.time()
-                if now - connected < self.SKIP_AFTER_CONNECT_S:
-                    continue
-                if self._check.broken(frame):
-                    skipped += 1
-                    self._bad_since = self._bad_since or now
-                    if now - last_note > 60:
-                        log.warning("Skipped %d broken video frame(s) (weak Wi-Fi?)", skipped)
-                        skipped, last_note = 0, now
-                    if now - self._bad_since < self.GIVE_UP_S:
-                        if now - max(self._bad_since, connected + self.SKIP_AFTER_CONNECT_S) >= self.BROKEN_RECONNECT_S:
-                            log.warning("Picture broken, reconnecting for a clean one")
-                            break
+            connected, last_note, skipped, why = time.time(), 0.0, collections.Counter(), "Camera stream dropped"
+            try:
+                for frame, clean in frames:
+                    now = time.time()
+                    if now - connected < self.SKIP_AFTER_CONNECT_S:
                         continue
-                    log.warning("No clean picture for %ds: taking the changed picture as normal", self.GIVE_UP_S)
-                    self._check.accept_next()
-                    self._check.broken(frame)
-                self._bad_since = None
-                with self._lock:
-                    self._frame, self._stamp = frame, now
-            cap.release()
+                    bad = "data lost" if not clean else "looks broken" if self._check.broken(frame) else None
+                    if bad:
+                        skipped[bad] += 1
+                        self._bad_since = self._bad_since or now
+                        if now - last_note > 60:
+                            log.warning("Skipped broken video frames (weak Wi-Fi?): %s",
+                                        ", ".join(f"{n} {k}" for k, n in skipped.items()))
+                            skipped, last_note = collections.Counter(), now
+                        if not clean or now - self._bad_since < self.GIVE_UP_S:
+                            if now - max(self._bad_since, connected + self.SKIP_AFTER_CONNECT_S) >= self.BROKEN_RECONNECT_S:
+                                why = "Picture broken"
+                                break
+                            continue
+                        log.warning("No clean picture for %ds: taking the changed picture as normal", self.GIVE_UP_S)
+                        self._check.accept_next()
+                        self._check.broken(frame)
+                    self._bad_since = None
+                    with self._lock:
+                        self._frame, self._stamp = frame, now
+            except Exception as e:
+                why = f"Camera stream error ({e.__class__.__name__})"
+            finally:
+                frames.close()
+            log.warning("%s, reconnecting", why)
             time.sleep(1)
 
     def read(self):

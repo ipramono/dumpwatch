@@ -1,7 +1,8 @@
 """Broken-picture safeguard in the live camera reader (Source + BrokenFrames), on made-up pictures.
 
-After lost Wi-Fi packets the decoder can leave part of the picture flat white for minutes; DumpWatch
-once took that for a large object in the zone. Checks that such frames never reach the watcher, that
+After lost Wi-Fi packets the decoder can leave part of the picture flat white or patterned for minutes;
+DumpWatch twice took that for a large object in the zone. Checks the decoder rule (skip after lost data
+until a clean keyframe), and the picture check behind it. Checks that such frames never reach the watcher, that
 the reader reconnects for a clean picture, that a real lasting change is accepted only after 90 s without a clean picture,
 and that sky, night and lighting changes pass.  Run:  python tests/check_broken_frames.py
 """
@@ -42,42 +43,36 @@ class Clock:
         self.t += s
 
 
+LOST = object()   # marks a frame the decoder reported lost data for: Source gets (None, False)
+
+
 def run(connections):
-    """connections: one list of frames per camera connection. Returns (published frames, log)."""
+    """connections: one list of frames per camera connection (a frame, or LOST).
+    Returns (published frames, log)."""
     clock, conns, published, logs, done = Clock(), list(connections), [], [], threading.Event()
 
-    class FakeCap:
-        def __init__(self, _src):
-            self.frames = list(conns.pop(0)) if conns else None
+    def connect():
+        if not conns:
+            done.set()
+            threading.Event().wait()           # no more connections: park the reader thread
+        items = conns.pop(0)
 
-        def isOpened(self):
-            if self.frames is None:
-                done.set()
-                threading.Event().wait()       # no more connections: park the reader thread
-            return True
-
-        def set(self, *_):
-            pass
-
-        def read(self):
-            clock.t += 0.1
-            if not self.frames:
-                return False, None
-            return True, self.frames.pop(0)
-
-        def release(self):
-            pass
+        def frames():
+            for f in items:
+                clock.t += 0.1
+                yield (None, False) if f is LOST else (f, True)
+        return frames()
 
     class Log:
         def info(self, msg, *a):
             logs.append(msg % a)
         warning = info
 
-    dw.cv2.VideoCapture, dw.time, dw.log = FakeCap, clock, Log()
+    dw.time, dw.log = clock, Log()
     src = dw.Source.__new__(dw.Source)
     src.src, src.is_file, src.fps = "rtsp://fake", False, 8
     src._frame, src._stamp, src._lock = None, 0.0, threading.Lock()
-    src._check, src._bad_since = dw.BrokenFrames(), None
+    src._check, src._bad_since, src._connect = dw.BrokenFrames(), None, connect
     orig_lock = src._lock
 
     class Spy:
@@ -109,7 +104,7 @@ def check(name, ok, detail=""):
 # 1. Good picture, then the right half breaks for minutes; reconnecting brings a clean picture
 pub, logs = run([[SCENE] * 60 + [BROKEN] * 600, [SCENE] * 60])
 check("no broken frame reaches the watcher", not any(same(f, BROKEN) for f in pub))
-check("reconnects for a clean picture", any("reconnecting for a clean one" in m for m in logs), logs)
+check("reconnects for a clean picture", any("Picture broken, reconnecting" in m for m in logs), logs)
 check("clean frames keep coming after reconnecting", sum(same(f, SCENE) for f in pub) > 50)
 
 # 2. First seconds after connecting are skipped (a half-received first picture)
@@ -127,6 +122,54 @@ check("...only after several reconnects (about 90 s)", any("as normal" in m for 
 pub, logs = run([[SCENE] * 60 + [PATTERN] * 300, [SCENE] * 60])
 check("patterned broken frame never reaches the watcher", not any(same(f, PATTERN) for f in pub))
 check("clean picture used after reconnecting", same(pub[-1], SCENE))
+
+# 3c. Decoder reports lost data: those frames are skipped whatever they look like; a long loss reconnects
+pub, logs = run([[SCENE] * 60 + [LOST] * 20 + [SCENE] * 40])
+check("frames with lost data are skipped, clean ones pass", 69 <= len(pub) <= 71, f"{len(pub)} published")
+pub, logs = run([[SCENE] * 60 + [LOST] * 300, [SCENE] * 60])
+check("lasting data loss reconnects (never taken as normal)", any("Picture broken, reconnecting" in m for m in logs)
+      and not any("as normal" in m for m in logs) and same(pub[-1], SCENE))
+
+# 3d. The decoder rule itself (PyAV): after a complaint, wait for a keyframe without complaints
+if dw.av is not None:
+    class F:
+        def __init__(self, key):
+            self.key_frame = key
+
+        def to_ndarray(self, format):
+            return SCENE
+
+    class P:
+        def __init__(self, key, complain):
+            self.key, self.complain = key, complain
+
+        def decode(self):
+            if self.complain:
+                dw.av.logging.log(dw.av.logging.ERROR, "hevc", "Could not find ref with POC 3")
+            return [F(self.key)]
+
+    class C:
+        class streams:
+            video = [None]
+
+        def __init__(self, pkts):
+            self.pkts = pkts
+
+        def demux(self, _):
+            return iter(self.pkts)
+
+        def close(self):
+            pass
+    # key, ok, ok, complaint, ok, broken key (complaint), ok, clean key, ok
+    seq = [(1, 0), (0, 0), (0, 0), (0, 1), (0, 0), (1, 1), (0, 0), (1, 0), (0, 0)]
+    got = [clean for _, clean in dw.Source._av_frames(C([P(k, c) for k, c in seq]))]
+    want = [True, True, True, False, False, False, False, True, True]
+    check("decoder rule: skip from a complaint until a keyframe without one", got == want, f"{got}")
+    seq = [(0, 0), (0, 0), (1, 0), (0, 0)]
+    got = [clean for _, clean in dw.Source._av_frames(C([P(k, c) for k, c in seq]))]
+    check("decoder rule: nothing trusted before the first clean keyframe", got == [False, False, True, True], f"{got}")
+else:
+    print("skip  decoder rule (PyAV not installed)")
 
 # 4. Night (dark, flat) and the flat sky never count as broken
 b = dw.BrokenFrames()

@@ -53,10 +53,12 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
    measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
    No reliable Reolink app deep link exists; push.live_view_url is optional.
-7. Broken pictures (Wi-Fi packet loss leaves part of the frame flat white/gray or a repeating gray
-   pattern, sometimes for minutes; two false alarms on 2026-12-04) are skipped in Source: 8x8 blocks
-   vs the last good frame (detail lost, or shapes no longer match; blocks that got darker never count,
-   so lighting changes pass). Broken for 5 s -> reconnect; no clean picture for 90 s -> new normal.
+7. Broken pictures (Wi-Fi loss leaves part of the frame white, patterned or smeared, sometimes for minutes;
+   two false alarms on 2026-12-04) never reach detection. Source reads the camera with PyAV: after any
+   decoder complaint, frames are skipped until a keyframe decodes without one (keyframes can arrive
+   broken too). Backup: BrokenFrames picture check (8x8 blocks vs last good frame; lighting passes).
+   Broken 5 s -> reconnect; picture check finds no clean picture for 90 s -> new normal. Without PyAV,
+   OpenCV reads the camera and only the picture check is used. Log hides the camera password.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
    means a lighting change, and the background is reset.
 

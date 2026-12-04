@@ -10,3 +10,4 @@ flask>=3.0   # dashboard (dashboard/app.py)
 waitress   # dashboard web server
 pyjwt[crypto]   # dashboard: checks Cloudflare Access sign-in tokens
 segno           # QR code on the dashboard (alerts sign-up)
+av              # camera stream decoding: tells when video data was lost (broken frames)
