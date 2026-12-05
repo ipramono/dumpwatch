@@ -28,7 +28,7 @@ detection:
   zone_margin: 0.6          # extra area around the zone that is also analysed (people walking up)
   analysis_width: 960       # the zone area is cropped and zoomed to at most this size
   confidence: 0.35
-  min_object_size: 0.003    # smallest dumped item, as a fraction of the dump zone's area
+  min_object_size: 0.02     # smallest dumped item, as a fraction of the dump zone's area (0.003 alerted on specks at night)
                             # (0.003 ~ the chair in your test clip; raise it if leaves or litter cause alarms)
   persist_seconds: 5        # a new object must sit still this long before it counts
                             # (8 until 2026-12-02; 5 = alerts ~3 s sooner, aimed at furniture/mattresses)
