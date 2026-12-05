@@ -610,11 +610,10 @@ class DumpsterCheck:
         f = folder / "dumpster.json"
         if self.enabled and f.exists():
             self.poly = load_dumpster_polygon(f)                 # [[x, y], ...] as fractions
-            for mode in ("day", "night"):
-                ref_file = folder / f"dumpster_ref_{mode}.png"
-                r = cv2.imread(str(ref_file), cv2.IMREAD_GRAYSCALE) if ref_file.exists() else None
+            for ref_file in sorted(folder.glob("dumpster_ref_*.png")):     # day, night, and any extra looks
+                r = cv2.imread(str(ref_file), cv2.IMREAD_GRAYSCALE)
                 if r is not None:
-                    self.refs[mode] = r
+                    self.refs[ref_file.stem[len("dumpster_ref_"):]] = r
         self.active = self.enabled and self.poly is not None
         self.last_check = -1e9
         self.status, self.score, self.found = "in_place", 1.0, None
@@ -665,22 +664,28 @@ class DumpsterCheck:
                 self.save_reference(frame, mode)
                 log.info("Learned what the dumpster looks like in %s light", mode)
             return self.status
-        ref = self.refs[mode]
         gray, s, (x0, y0, x1, y1) = self._work(frame)
         H, W = gray.shape
         bw, bh = x1 - x0, y1 - y0
         sx0, sy0 = max(0, int(x0 - bw * self.margin)), max(0, int(y0 - bh * self.margin))
         sx1, sy1 = min(W, int(x1 + bw * self.margin)), min(H, int(y1 + bh * self.margin))
         area = gray[sy0:sy1, sx0:sx1]
-        if area.shape[0] < ref.shape[0] or area.shape[1] < ref.shape[1]:
-            return self.status
         pts = (np.array(self.poly) * [W, H]).astype(np.int32) - [x0, y0]
-        mask = np.zeros(ref.shape, np.uint8)
-        cv2.fillPoly(mask, [pts.astype(np.int32)], 1)
-        res = cv2.matchTemplate(self._edges(area), self._edges(ref), cv2.TM_CCOEFF_NORMED,
-                                mask=mask.astype(np.float32))
-        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
-        _, best, _, (bx, by) = cv2.minMaxLoc(res)
+        edges = self._edges(area)
+        # Compare with every stored look (day, infrared, colour at night, lid open...): the best one counts
+        best, bx, by = -1.0, 0, 0
+        for ref in self.refs.values():
+            if area.shape[0] < ref.shape[0] or area.shape[1] < ref.shape[1]:
+                continue
+            mask = np.zeros(ref.shape, np.uint8)
+            cv2.fillPoly(mask, [pts.astype(np.int32)], 1)
+            res = cv2.matchTemplate(edges, self._edges(ref), cv2.TM_CCOEFF_NORMED, mask=mask.astype(np.float32))
+            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            _, b, _, loc = cv2.minMaxLoc(res)
+            if b > best:
+                best, (bx, by) = b, loc
+        if best < -0.5:
+            return self.status
         fx, fy = bx + sx0, by + sy0
         shift = np.hypot(fx - x0, fy - y0) / max(bw, 1)
         self.score = float(best)

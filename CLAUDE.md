@@ -37,7 +37,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 - config.yaml: all settings, NOT in git (holds the camera password, ntfy topics, healthchecks URL);
   config.example.yaml is the same with placeholders. The real config.yaml lives on the PC (~/dumpwatch)
   and the owner's Mac; after changing config.example.yaml, make the same change in both real copies; zone.json (--setup-zone or --setup-dumpster) overrides zone.polygon;
-  dumpster.json + dumpster_ref_<day|night>.png hold the dumpster outline and its look
+  dumpster.json + dumpster_ref_*.png hold the dumpster outline and its looks (day, night = infrared, plus extra
+  looks such as night_colour, added by hand; the check uses the best-matching one. 2026-12-04: colour-at-night
+  with the lid propped open by a full load scored 0.42 vs day/night refs -> false "out of place"; 0.87 with night_colour)
 
 ## How detection works
 1. The zone plus a margin is cropped from the frame and zoomed, so a far dumpster still has enough pixels.
