@@ -144,6 +144,7 @@ class BrokenFrames:
     FLAT, DETAIL = 2.0, 5.0    # block std (0-255 gray): below FLAT no detail, from DETAIL clear detail
     MATCH = 0.2                # shapes still match above this correlation
     MAX_BAD = 0.2              # broken when more than this share of blocks is broken (seen: 0.27-0.32)
+    GREY, COLOUR = 4.0, 15.0   # infrared picture: median block colour below GREY; a block above COLOUR = garbage
 
     def __init__(self):
         self.ref = None
@@ -160,7 +161,18 @@ class BrokenFrames:
         lost = (sa < cls.FLAT) | ((sa >= cls.DETAIL) & (corr < cls.MATCH))
         return float(((sb >= cls.DETAIL) & lost & (ma > 0.6 * mb)).mean())
 
+    @classmethod
+    def colour_in_grey(cls, frame):
+        """Infrared video is grey; lost data can leave bright purple/green blocks in it (2026-12-05 00:38,
+        too small a share of the picture for the block check). Clean infrared: every block <= 2.3."""
+        s = cv2.resize(frame, (192, 72), interpolation=cv2.INTER_AREA)
+        ycc = cv2.cvtColor(s, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+        c = (np.abs(ycc[..., 1] - 128) + np.abs(ycc[..., 2] - 128)).reshape(9, 8, 24, 8).mean(axis=(1, 3))
+        return bool(np.median(c) < cls.GREY and c.max() > cls.COLOUR)
+
     def broken(self, frame):
+        if self.colour_in_grey(frame):
+            return True
         cur = self._blocks(frame)
         if self.ref is not None and self.bad_share(cur, self.ref) > self.MAX_BAD:
             return True

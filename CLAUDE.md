@@ -58,7 +58,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 7. Broken pictures (Wi-Fi loss leaves part of the frame white, patterned or smeared, sometimes for minutes;
    two false alarms on 2026-12-04) never reach detection. Source reads the camera with PyAV: after any
    decoder complaint, frames are skipped until a keyframe decodes without one (keyframes can arrive
-   broken too). Backup: BrokenFrames picture check (8x8 blocks vs last good frame; lighting passes).
+   broken too). Backup: BrokenFrames picture check (8x8 blocks vs last good frame; lighting passes),
+   plus colour-in-infrared: a grey (infrared) picture with any strongly coloured block is garbage
+   (2026-12-05 00:38: purple blocks in a small part of the frame became the background -> false alarm).
    Broken 5 s -> reconnect; picture check finds no clean picture for 90 s -> new normal. Without PyAV,
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
 8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one

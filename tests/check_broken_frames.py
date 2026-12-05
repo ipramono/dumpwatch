@@ -191,6 +191,16 @@ for name, img in {"brighter (sun)": np.clip(SCENE * 1.5, 0, 255), "darker (cloud
     share = dw.BrokenFrames.bad_share(blk(img.astype(np.uint8)), blk(SCENE))
     check(f"{name} is not broken ({share:.2f})", share <= dw.BrokenFrames.MAX_BAD)
 
+# 4b. Purple/green garbage in an infrared (grey) picture, like 2026-12-05 00:38: caught at once
+IR = cv2.cvtColor(cv2.cvtColor(SCENE, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+IR_GARBAGE = IR.copy()
+IR_GARBAGE[H // 2:, W // 3: W // 2] = (230, 60, 220)        # magenta blocks over a small part of the picture
+b = dw.BrokenFrames()
+b.broken(IR)
+check("colour garbage in an infrared picture is caught", b.broken(IR_GARBAGE))
+check("clean infrared picture passes", not dw.BrokenFrames().broken(IR))
+check("clean colour picture passes", not dw.BrokenFrames().broken(SCENE))
+
 # 5. Cost on a full camera frame (the reader runs at the camera's 10 fps)
 import time as _t  # noqa: E402
 big = cv2.resize(SCENE, (4608, 1728))
