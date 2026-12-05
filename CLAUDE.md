@@ -64,7 +64,11 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    video was broken, no alert, and the photo becomes the background. Person/vehicle at the spot in the
    photo, or no photo -> alert anyway. Live check 2026-12-04: photo and video same size, 367/368 spots match.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
-   means a lighting change, and the background is reset.
+   means a lighting change, and the background is reset. At night the camera flips between colour
+   (its floodlight on) and infrared; in infrared the pickup mirror's shadow caused 9 false alarms on
+   2026-12-04. So when the whole view differs from the background (median > 10), the background
+   follows the picture for 4 s while the switch settles. min_object_size 0.02 (was 0.003).
+   Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
 
 ## Status (prototype, not tuned)
 - Tested only on one 20 s recording of a real incident (person leaves a red chair by the dumpster).

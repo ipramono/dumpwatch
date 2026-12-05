@@ -355,6 +355,9 @@ class NoDetector:
 
 # ---------------------------------------------------------------- dumping logic
 class Watcher:
+    LIGHT_SHIFT = 10   # median change of the whole view vs the background (0-255) that means new lighting
+    SETTLE_S = 4       # after new lighting, follow the picture this long (switches take a few frames)
+
     def __init__(self, d: dict, shape, zone_pts):
         """zone_pts: polygon in pixels of the working image."""
         self.h, self.w = shape
@@ -370,6 +373,7 @@ class Watcher:
         self.zone_px = max(1, cv2.countNonZero(self.zone))
         self.min_area = d.get("min_object_size", 0.01) * self.zone_px
         self.ref = None
+        self.settle_until = -1e9
         self.persist = np.zeros((self.h, self.w), np.float32)
         self.changed = np.zeros((self.h, self.w), np.uint8)
         self.last_t = None
@@ -404,6 +408,18 @@ class Watcher:
             self.ref = gray.astype(np.float32)
             return events
 
+        # The whole picture differs from the background: the camera switched colour <-> infrared, its
+        # floodlight went on/off, or dusk. Lighting, not dumping: follow the picture while it settles.
+        small = [cv2.resize(x, (48, 32), interpolation=cv2.INTER_AREA).astype(np.float32) for x in (gray, self.ref)]
+        if np.median(np.abs(small[0] - small[1])) > self.LIGHT_SHIFT:
+            if t >= self.settle_until:
+                log.info("Whole picture changed (lighting), refreshing background")
+            self.settle_until = t + self.SETTLE_S
+        if t < self.settle_until:
+            self.ref = gray.astype(np.float32)
+            self.persist[:] = 0
+            return events
+
         visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
         in_zone = [d for d in visitors if self.box_in_zone(d.box)]
         if in_zone:
@@ -435,6 +451,7 @@ class Watcher:
             log.info("Large lighting change, refreshing background")
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
+            self.settle_until = t + self.SETTLE_S
             return events
 
         ch, oc = visible > 0, occ > 0
@@ -1292,7 +1309,6 @@ def run(args, cfg):
     log.info("Watching. Zone=%s  analysis=%dx%d  alarms=%s", cfg["zone"]["polygon"], aw, ah,
              "on" if alarms_on else "off (test file)")
     try:
-        light = None
         while True:
             loop_start = time.time()
             if frame is None:
@@ -1309,12 +1325,6 @@ def run(args, cfg):
 
             small = view.crop(frame)
             blurred = cv2.GaussianBlur(small, (5, 5), 0)
-            mode = DumpsterCheck.light_mode(small)
-            if mode != light:                     # camera switched colour <-> infrared: new background
-                if light is not None:
-                    log.info("Camera switched to %s mode, refreshing background", mode)
-                    watcher.ref = None
-                light = mode
             dets, departed = fixtures.filter(detector(small), t)
             for box in departed:
                 watcher.reset_region(box, blurred)
