@@ -1292,6 +1292,7 @@ def run(args, cfg):
     log.info("Watching. Zone=%s  analysis=%dx%d  alarms=%s", cfg["zone"]["polygon"], aw, ah,
              "on" if alarms_on else "off (test file)")
     try:
+        light = None
         while True:
             loop_start = time.time()
             if frame is None:
@@ -1308,6 +1309,12 @@ def run(args, cfg):
 
             small = view.crop(frame)
             blurred = cv2.GaussianBlur(small, (5, 5), 0)
+            mode = DumpsterCheck.light_mode(small)
+            if mode != light:                     # camera switched colour <-> infrared: new background
+                if light is not None:
+                    log.info("Camera switched to %s mode, refreshing background", mode)
+                    watcher.ref = None
+                light = mode
             dets, departed = fixtures.filter(detector(small), t)
             for box in departed:
                 watcher.reset_region(box, blurred)
