@@ -85,7 +85,10 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    means a lighting change, and the background is reset. At night the camera flips between colour
    (its floodlight on) and infrared; in infrared the pickup mirror's shadow caused 9 false alarms on
    2026-12-04. So when the whole view differs from the background (median > 10), the background
-   follows the picture for 4 s while the switch settles. min_object_size 0.02 (was 0.003).
+   follows the picture while the switch settles: until it has held still for 4 s (max 30 s; moving people and
+   vehicles don't count). 2026-12-06 14:59: two broken-video bursts 4 s apart looked like a lighting change and
+   the fixed 4 s window ended on the second one, so garbage became the background (seen at once in the why
+   picture). tests/check_glitch_burst.py. Saved clips are re-compressed: broken-video events don't replay from them. min_object_size 0.02 (was 0.003).
    Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
    Shadows (Watcher.same_ground): before alerting, the ground's texture at the spot is compared with the
    background (gradient correlation, -1..1). A shadow keeps the asphalt's grain and stains (>= 0.5 = not an
@@ -136,3 +139,4 @@ python tests/check_photo_check.py   # photo check before alerts: real objects al
 python tests/check_broken_frames.py   # broken-picture safeguard (half-white frames after lost Wi-Fi packets)
 python tests/check_car_door.py   # parked car's open door and a dog are not dumping; items on the dumpster still are
 python tests/check_shadow.py   # shadows coming/going are not dumping; plain, textured and dark items still are
+python tests/check_glitch_burst.py   # broken-video bursts are never learned as the background

@@ -374,7 +374,8 @@ class NoDetector:
 # ---------------------------------------------------------------- dumping logic
 class Watcher:
     LIGHT_SHIFT = 10   # median change of the whole view vs the background (0-255) that means new lighting
-    SETTLE_S = 4       # after new lighting, follow the picture this long (switches take a few frames)
+    SETTLE_S = 4       # after new lighting, follow the picture until it has been steady this long
+    SETTLE_MAX_S = 30  # ... but never longer (long broken video is handled by Source's reconnect)
 
     def __init__(self, d: dict, shape, zone_pts):
         """zone_pts: polygon in pixels of the working image."""
@@ -392,6 +393,8 @@ class Watcher:
         self.min_area = d.get("min_object_size", 0.01) * self.zone_px
         self.ref = None
         self.settle_until = -1e9
+        self.settle_start = None
+        self.prev_small = None
         self.persist = np.zeros((self.h, self.w), np.float32)
         self.changed = np.zeros((self.h, self.w), np.uint8)
         self.last_t = None
@@ -459,14 +462,30 @@ class Watcher:
         # The whole picture differs from the background: the camera switched colour <-> infrared, its
         # floodlight went on/off, or dusk. Lighting, not dumping: follow the picture while it settles.
         small = [cv2.resize(x, (48, 32), interpolation=cv2.INTER_AREA).astype(np.float32) for x in (gray, self.ref)]
+        prev, self.prev_small = self.prev_small, small[0]
         if np.median(np.abs(small[0] - small[1])) > self.LIGHT_SHIFT:
             if t >= self.settle_until:
                 log.info("Whole picture changed (lighting), refreshing background")
             self.settle_until = t + self.SETTLE_S
         if t < self.settle_until:
+            # Still jumping from frame to frame (broken-video bursts, 2026-12-06 14:59: two bursts 4 s apart,
+            # the second one became the background): keep following until the picture holds still.
+            if self.settle_start is None:
+                self.settle_start = t
+            calm = np.ones((32, 48), bool)          # people/vehicles moving don't count as jumpy
+            for d in dets:
+                if d.cls in VISITOR_CLASSES:
+                    x1, y1, x2, y2 = d.box
+                    calm[int(y1 * 32 / self.h):int(np.ceil(y2 * 32 / self.h)),
+                         int(x1 * 48 / self.w):int(np.ceil(x2 * 48 / self.w))] = False
+            jumpy = prev is not None and np.mean((np.abs(small[0] - prev).max(axis=-1) if small[0].ndim == 3
+                                                  else np.abs(small[0] - prev))[calm] > 30) > 0.05
+            if jumpy and t - self.settle_start < self.SETTLE_MAX_S:
+                self.settle_until = t + self.SETTLE_S
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
             return events
+        self.settle_start = None
 
         visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
         in_zone = [d for d in visitors if self.box_in_zone(d.box)]
