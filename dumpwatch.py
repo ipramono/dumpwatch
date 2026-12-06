@@ -38,6 +38,7 @@ import csv
 import datetime as dt
 import json
 import logging
+import shutil
 import sys
 import threading
 import time
@@ -54,7 +55,11 @@ BASE = Path(__file__).resolve().parent
 log = logging.getLogger("dumpwatch")
 
 # COCO class ids used by YOLO
-VISITOR_CLASSES = {0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+VISITOR_CLASSES = {0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck",
+                   15: "cat", 16: "dog"}
+LIVING_CLASSES = {0, 15, 16}      # never scenery, even when they stand still (2026-12-05: a dog on a
+                                  # leash by the dumpster was part of a false dumping alarm)
+VEHICLE_CLASSES = {2, 3, 5, 7}
 DUMP_CLASSES = {56: "chair", 57: "couch",
                 59: "bed/mattress", 60: "table", 62: "tv", 68: "microwave", 69: "oven",
                 72: "refrigerator"}
@@ -78,6 +83,7 @@ class Event:
     boxes: list = field(default_factory=list)
     labels: list = field(default_factory=list)
     visitor_seen: bool = True
+    why: object = None             # picture: what DumpWatch took as normal vs what it saw (saved as *_why.jpg)
 
 
 # ---------------------------------------------------------------- video input
@@ -412,6 +418,36 @@ class Watcher:
             self.ref[y1:y2, x1:x2] = img[y1:y2, x1:x2]
             self.persist[y1:y2, x1:x2] = 0
 
+    SAME_GROUND = 0.5  # texture match (-1..1) above which a change is a shadow, not an object (2026-12-05:
+                       # pickup's shadow leaving 0.73, pasted items <= 0.07)
+
+    def same_ground(self, img, mask) -> float:
+        """How much the ground's texture (asphalt grain, stains, lines) at `mask` is still the same as
+        in the background. A shadow or light change keeps it (high); an object covers it (near 0)."""
+        def grad(x):
+            g = x if x.ndim == 2 else cv2.cvtColor(x, cv2.COLOR_BGR2GRAY)
+            g = cv2.GaussianBlur(g.astype(np.float32), (7, 7), 0)
+            return np.concatenate([cv2.Sobel(g, cv2.CV_32F, 1, 0)[mask], cv2.Sobel(g, cv2.CV_32F, 0, 1)[mask]])
+        a, b = grad(img), grad(cv2.convertScaleAbs(self.ref))
+        a, b = a - a.mean(), b - b.mean()
+        return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-6))
+
+    def why_picture(self, img, blobs, scores):
+        """Side by side: the background DumpWatch compared against (left) and the picture now (right),
+        new objects boxed with their texture score. Shows at a glance why it alerted (2026-12-05: a dog
+        and headlight glare had been learned into the background; finding that took hours of replays)."""
+        sides = [cv2.convertScaleAbs(self.ref), img.copy()]
+        for side in sides:
+            if side.ndim == 2:
+                continue
+            cv2.polylines(side, [self.zone_pts], True, (0, 255, 255), 1)
+            for (x, y, w, h), sc in zip(blobs, scores):
+                cv2.rectangle(side, (x, y), (x + w, y + h), (0, 0, 255), 2)
+                cv2.putText(side, f"{sc:.2f}", (x, max(12, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+        for side, text in zip(sides, ("normal (background)", "now")):
+            cv2.putText(side, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        return np.hstack(sides)
+
     def update(self, gray, dets, t) -> list:
         dt_ = 0.0 if self.last_t is None else float(np.clip(t - self.last_t, 0, 1.0))
         self.last_t = t
@@ -471,15 +507,37 @@ class Watcher:
         self.persist[~ch & ~oc] = 0                # flicker resets; hidden pixels keep their count
 
         stable = np.where(self.persist >= self.persist_s, 255, 0).astype(np.uint8)
-        n, _, stats, _ = cv2.connectedComponentsWithStats(stable)
-        blobs = [tuple(int(v) for v in stats[i, :4]) for i in range(1, n)
-                 if stats[i, cv2.CC_STAT_AREA] >= self.min_area]
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(stable)
+        blobs, scores = [], []
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] < self.min_area:
+                continue
+            box = tuple(int(v) for v in stats[i, :4])
+            score = self.same_ground(gray, lab == i)
+            scores.append(score)
+            if score >= self.SAME_GROUND:
+                # The ground's own texture is still there, only brighter/darker: a shadow came or went.
+                # Learn the whole changed patch around it (not just this box: a straight cut would
+                # leave a fake edge that alarms next).
+                log.info(f"Shadow or light, not an object (same ground {score:.2f}) at {box}")
+                m = np.zeros_like(visible)
+                m[lab == i] = 255
+                patch = cv2.dilate(m, self.kernel, iterations=4)
+                _, clab = cv2.connectedComponents(visible)
+                touched = np.unique(clab[(patch > 0) & (visible > 0)])
+                patch[np.isin(clab, touched[touched > 0])] = 255
+                patch = (cv2.dilate(patch, self.kernel, iterations=2) > 0) & ~oc   # never behind a visitor
+                self.ref[patch] = gray[patch]
+                self.persist[patch] = 0
+            else:
+                blobs.append(box)
         if blobs:
             recent = t - self.last_visitor_t < 300
             if recent or not self.require_visitor:
                 labels = sorted({d.name for d in dets if d.cls in DUMP_CLASSES
                                  and any(_overlap(d.box, b) > 0.4 for b in blobs)})
-                events.append(Event("dumping", blobs, labels, recent))
+                events.append(Event("dumping", blobs, labels, recent,
+                                    self.why_picture(gray, blobs, [s for s in scores if s < self.SAME_GROUND])))
             for x, y, w, h in blobs:              # learn it as the new normal: no repeat alarms
                 self.ref[y:y + h, x:x + w] = gray[y:y + h, x:x + w]
                 self.persist[y:y + h, x:x + w] = 0
@@ -509,14 +567,50 @@ class Watcher:
 
 class Fixtures:
     """Things the AI keeps seeing in the same place (the dumpster, bins, parked cars)
-    are scenery, not visitors. People are never treated as scenery."""
+    are scenery, not visitors. People and animals are never treated as scenery.
 
-    def __init__(self, d: dict):
+    A parked vehicle's door, trunk or tailgate opening makes its box grow. The part it grew by is
+    returned as a vehicle detection, so it is hidden like any vehicle and the open door is not taken
+    for a dumped object (2026-12-05 false alarm: the tenant's pickup beside the dumpster). Not for
+    things on the dumpster (dumpster or bins misread as "truck"): something dumped against them can
+    widen their box too, and must still alert."""
+
+    GROW = 0.1          # box wider/taller than its parked shape by this share = door/trunk open
+
+    def __init__(self, d: dict, protect=None):
+        """protect: uint8 mask (working image) of the dumpster; fixtures touching it never 'grow'."""
         self.after = d.get("fixture_seconds", 30)
         self.startup = d.get("startup_seconds", 5)
         self.parked = d.get("parked_vehicle_seconds", 600)
-        self.tracks = []   # dict(box, cls, first, last, fixture_since)
+        self.protect = protect
+        self.tracks = []   # dict(box, cls, first, last, fixture_since, home, may_grow)
         self.t0 = None
+
+    def _may_grow(self, tr) -> bool:
+        if tr["cls"] not in VEHICLE_CLASSES:
+            return False
+        if self.protect is None:
+            return True
+        h, w = self.protect.shape
+        x1, y1, x2, y2 = [int(v) for v in tr["home"]]
+        x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, w), min(y2, h)
+        return x2 <= x1 or y2 <= y1 or cv2.countNonZero(self.protect[y1:y2, x1:x2]) == 0
+
+    def _growth(self, d, home):
+        """Parts of box d outside the parked shape `home`, as vehicle detections (one per side)."""
+        x1, y1, x2, y2 = d.box
+        hx1, hy1, hx2, hy2 = home
+        gw, gh = self.GROW * (hx2 - hx1), self.GROW * (hy2 - hy1)
+        parts = []
+        if x2 > hx2 + gw:
+            parts.append((hx2, y1, x2, y2))
+        if x1 < hx1 - gw:
+            parts.append((x1, y1, hx1, y2))
+        if y2 > hy2 + gh:
+            parts.append((x1, hy2, x2, y2))
+        if y1 < hy1 - gh:
+            parts.append((x1, y1, x2, hy1))
+        return [Det(7, p, d.conf) for p in parts]
 
     def filter(self, dets, t):
         """Returns (active detections, boxes of long-parked things that just left)."""
@@ -524,25 +618,42 @@ class Fixtures:
             self.t0 = t
         active, matched = [], set()
         for d in dets:
-            if d.cls == 0:
+            if d.cls in LIVING_CLASSES:
                 active.append(d)
                 continue
-            best, score = None, 0.5
+            # A box that contains a parked vehicle's parked shape is that vehicle (perhaps with its door
+            # open). Checked first: the AI sometimes also has a short-lived duplicate (e.g. "bus") of it.
+            best, score = None, 0.8
             for i, tr in enumerate(self.tracks):
-                s = _iou(d.box, tr["box"])
-                if s > score and i not in matched:
-                    best, score = i, s
+                if i not in matched and tr["may_grow"]:
+                    s = _contains(d.box, tr["home"])
+                    if s > score:
+                        best, score = i, s
             if best is None:
-                self.tracks.append(dict(box=d.box, cls=d.cls, first=t, last=t, fixture_since=None))
+                score = 0.5
+                for i, tr in enumerate(self.tracks):
+                    s = _iou(d.box, tr["box"])
+                    if s > score and i not in matched:
+                        best, score = i, s
+            if best is None:
+                self.tracks.append(dict(box=d.box, cls=d.cls, first=t, last=t, fixture_since=None,
+                                        home=None, may_grow=False))
                 best = len(self.tracks) - 1
             tr = self.tracks[best]
             matched.add(best)
             tr["last"] = t
+            if tr["fixture_since"] is not None and tr["may_grow"]:
+                grown = self._growth(d, tr["home"])
+                active += grown
+                if grown:
+                    continue     # keep its parked shape and box while the door is open
             tr["box"] = tuple(0.8 * a + 0.2 * b for a, b in zip(tr["box"], d.box))
             if tr["fixture_since"] is None and (
                     t - tr["first"] >= self.after or
                     (tr["first"] - self.t0 <= 1.0 and t - self.t0 >= self.startup)):
                 tr["fixture_since"] = t
+                tr["home"] = tr["box"]
+                tr["may_grow"] = self._may_grow(tr)
             if tr["fixture_since"] is None:
                 active.append(d)
         left, keep = [], []
@@ -554,6 +665,14 @@ class Fixtures:
                 keep.append(tr)      # fixtures survive short AI misses
         self.tracks = keep
         return active, left
+
+
+def _contains(big, small) -> float:
+    """Share of box `small` that lies inside box `big`."""
+    ix = max(0.0, min(big[2], small[2]) - max(big[0], small[0]))
+    iy = max(0.0, min(big[3], small[3]) - max(big[1], small[1]))
+    area = max(1e-6, (small[2] - small[0]) * (small[3] - small[1]))
+    return ix * iy / area
 
 
 def _iou(a, b):
@@ -1006,6 +1125,87 @@ class Recorder:
             self._finish()
 
 
+class CameraFootage:
+    """Keeps the camera's own SD-card recordings around an important event (dumping, dumpster out of
+    place), because the card overwrites itself after about 4 days. Each request is a small .pending
+    file in events/camera/, so a restart does not lose it; a background thread downloads the
+    recordings once the 'after' part exists. Overlapping requests share one download."""
+
+    def __init__(self, camera, folder: Path, minutes: float, keep_days=None):
+        self.camera, self.minutes, self.keep_days = camera, float(minutes), keep_days
+        self.folder = folder / "camera"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def request(self, kind: str, when: dt.datetime | None = None):
+        when = when or dt.datetime.now()
+        span = dt.timedelta(minutes=self.minutes)
+        start, end = when - span, when + span
+        with self.lock:
+            for p in self.folder.glob("*.pending"):
+                job = json.loads(p.read_text())
+                if dt.datetime.fromisoformat(job["start"]) <= end and start <= dt.datetime.fromisoformat(job["end"]):
+                    job["end"] = max(dt.datetime.fromisoformat(job["end"]), end).isoformat(timespec="seconds")
+                    job["kinds"] = sorted(set(job["kinds"]) | {kind})
+                    p.write_text(json.dumps(job))
+                    log.info("Camera footage: %s joins %s (until %s)", kind, p.stem, job["end"])
+                    return
+            name = f"{when:%Y%m%d-%H%M%S}_{kind}"
+            (self.folder / f"{name}.pending").write_text(json.dumps(
+                {"start": start.isoformat(timespec="seconds"), "end": end.isoformat(timespec="seconds"),
+                 "kinds": [kind], "first_try": None}))
+        log.info("Camera footage %s to %s will be copied from the camera's SD card at about %s",
+                 f"{start:%H:%M}", f"{end:%H:%M}", f"{end + dt.timedelta(minutes=2):%H:%M}")
+
+    def _loop(self):
+        while True:
+            time.sleep(60)
+            for p in sorted(self.folder.glob("*.pending")):
+                try:
+                    self._fetch(p)
+                except Exception as e:
+                    log.warning("Camera footage %s: %s (will retry)", p.stem, e)
+            self._cleanup()
+
+    def _fetch(self, p: Path):
+        with self.lock:
+            job = json.loads(p.read_text())
+        start, end = dt.datetime.fromisoformat(job["start"]), dt.datetime.fromisoformat(job["end"])
+        if dt.datetime.now() < end + dt.timedelta(minutes=2):      # the camera finishes its file first
+            return
+        if not job.get("first_try"):
+            job["first_try"] = dt.datetime.now().isoformat(timespec="seconds")
+            with self.lock:
+                p.write_text(json.dumps(job))
+        elif dt.datetime.now() - dt.datetime.fromisoformat(job["first_try"]) > dt.timedelta(days=2):
+            log.error("Camera footage %s: gave up after 2 days of failures", p.stem)
+            p.rename(p.with_suffix(".failed"))
+            return
+        out = self.folder / p.stem
+        out.mkdir(exist_ok=True)
+        files = [f for f in self.camera.recordings(start, end) if f["end"] >= start and f["start"] <= end]
+        t0, mb = time.time(), 0
+        for f in files:
+            dest = out / Path(f["name"]).name
+            if not dest.exists():
+                self.camera.download(f["name"], dest)
+                mb += dest.stat().st_size / 1048576
+        with self.lock:
+            p.unlink()
+        log.info("Camera footage %s saved: %d recordings, %.0f MB new, %.0f s", p.stem, len(files), mb,
+                 time.time() - t0)
+
+    def _cleanup(self):
+        if not self.keep_days:
+            return
+        cutoff = time.time() - float(self.keep_days) * 86400
+        for d in self.folder.iterdir():
+            if d.is_dir() and d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+                log.info("Deleted camera footage %s (older than %s days)", d.name, self.keep_days)
+
+
 def phone_clip(frames, path: Path, fps: float, max_width: int = 1280, crf: int = 30) -> Path | None:
     """Small MP4 for the phone from [(t, jpeg), ...] (the seconds before an alarm, which show
     the drop). About 1-2 MB, so ntfy.sh accepts it. Returns None if it could not be made."""
@@ -1263,6 +1463,12 @@ def run(args, cfg):
     if not src.is_file and cam_api.get("host") and cam_api.get("password"):
         from alarms import ReolinkSiren
         photo_check = PhotoCheck(ReolinkSiren(cam_api).snap, detector)
+    footage = None
+    rec_cfg = cfg.get("recording", {})
+    if not src.is_file and cam_api.get("host") and cam_api.get("password") and rec_cfg.get("camera_footage_minutes"):
+        from alarms import ReolinkSiren
+        footage = CameraFootage(ReolinkSiren(cam_api), events_dir, rec_cfg["camera_footage_minutes"],
+                                rec_cfg.get("keep_days"))
     armed_spec = cfg.get("schedule", {}).get("armed_hours")
 
     frame, t = None, None
@@ -1281,8 +1487,15 @@ def run(args, cfg):
                 for x, y in base_zone]
         v = View(frame.shape, poly, d)
         w_, h_ = v.size
-        return v, Watcher(d, (h_, w_), v.zone_pts), Fixtures(d), poly
+        protect = None             # the dumpster (where it now is), so it never counts as a "grown" vehicle
+        if dumpster.poly is not None:
+            pts = ((np.array(dumpster.poly) + offset) * [frame.shape[1], frame.shape[0]] - [v.x0, v.y0]) * v.scale
+            protect = np.zeros((h_, w_), np.uint8)
+            cv2.fillPoly(protect, [pts.astype(np.int32)], 255)
+        return v, Watcher(d, (h_, w_), v.zone_pts), Fixtures(d, protect), poly
 
+    dump_cfg = cfg.get("dumpster", {})
+    dumpster = DumpsterCheck(dump_cfg, BASE)
     view, watcher, fixtures, _ = build()
     aw, ah = view.size
     zone_offset = (0.0, 0.0)          # how far the zone currently follows the moved dumpster
@@ -1301,8 +1514,6 @@ def run(args, cfg):
     if new_log:
         logw.writerow(["time", "video_seconds", "event", "items", "person_or_vehicle_seen", "snapshot", "clip"])
 
-    dump_cfg = cfg.get("dumpster", {})
-    dumpster = DumpsterCheck(dump_cfg, BASE)
     dumpster_alerts = DumpsterAlerts(dump_cfg)
     follow_zone = bool(dump_cfg.get("zone_follows", True))
     status = "in_place"
@@ -1364,6 +1575,8 @@ def run(args, cfg):
                                 "belongs there from now on.") if moved and follow_zone else ""
                         alarms.dumpster(dsnap, dumpster.describe() + " Please check it." + note,
                                         offer_new_spot=moved)
+                        if footage:
+                            footage.request("dumpster")
                     else:
                         log.info("Dumpster back in place")
                         alarms.dumpster_back()
@@ -1446,6 +1659,8 @@ def run(args, cfg):
                                    [cv2.IMWRITE_JPEG_QUALITY, 90]):
                     log.error("Could not save snapshot %s", snap)
                     snap = None
+                if ev.why is not None:
+                    cv2.imwrite(str(events_dir / f"{name}_why.jpg"), ev.why, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 before = recorder.recent() if ev.kind == "dumping" else []
                 clip = recorder.start(name, t, frame.shape)
                 items = ", ".join(ev.labels) or "unknown object"
@@ -1458,6 +1673,8 @@ def run(args, cfg):
                 if alarms:
                     if ev.kind == "dumping":
                         alarms.dumping(snap, detail, ev.visitor_seen)
+                        if footage:
+                            footage.request("dumping")
                         if before and alarms.wants_video():
                             threading.Thread(target=send_quick_clip, daemon=True,
                                              args=(alarms, before, recorder.measured_fps(before, fps),

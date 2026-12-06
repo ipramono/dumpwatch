@@ -44,10 +44,13 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 ## How detection works
 1. The zone plus a margin is cropped from the frame and zoomed, so a far dumpster still has enough pixels.
 2. YOLO (yolo11s, predict mode, not track; run by OpenVINO when detection.openvino, ~310 ms/frame on
-   the PC vs ~800 with PyTorch) finds people and vehicles. Their boxes are masked
+   the PC vs ~800 with PyTorch) finds people, dogs/cats and vehicles. Their boxes are masked
    and stay masked for 2 s after the AI loses them.
-3. `Fixtures`: non-person detections that stay put (dumpster or bins misread as "truck", parked
-   cars) count as scenery. When a long-parked vehicle leaves, its spot is reset in the background.
+3. `Fixtures`: detections that stay put (dumpster or bins misread as "truck", parked cars) count as
+   scenery; people and animals never do. When a long-parked vehicle leaves, its spot is reset in the
+   background. A parked vehicle's box growing >10% (door/trunk open) hides only the added part
+   (2026-12-05 false alarm: tenant's pickup beside the dumpster opened its door into the zone, plus
+   their dog); not for fixtures touching the dumpster outline, so items dumped against it still alert.
 4. Colour difference against a learned background, kept per pixel. A new region that stays still
    for persist_seconds and is at least min_object_size of the zone area means dumping.
    persist_seconds=5 (was 8; the owner mainly wants furniture/mattresses caught, quickly).
@@ -55,6 +58,17 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
    measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
    No reliable Reolink app deep link exists; push.live_view_url is optional.
+   Camera footage (CameraFootage): after a dumping or dumpster-out-of-place alert, the camera's own
+   SD-card recordings (full quality, recording.camera_footage_minutes = 5 before to after, ~150 MB) are copied
+   to events/camera/<time>_<kind>/, because the 64 GB card overwrites itself after ~4 days. Queued as
+   .pending files (survive restarts), fetched once the 'after' part exists, overlapping alerts share one
+   copy, download limited to 0.5 MB/s: faster downloads broke the live video over this Wi-Fi (2026-12-05).
+   The camera's Download command needs unencoded '/' in the file path (404 otherwise).
+   Why picture: with each dumping alert, events/<time>_dumping_why.jpg shows the background DumpWatch compared
+   against next to the picture at the alert (zoomed zone view, objects boxed with their texture score), so the
+   cause of a false alarm is visible without replaying footage (2026-12-05: a dog and headlight glare learned
+   into the background took hours of replays to find). Not listed as events on the dashboard.
+   Investigate on the PC (nice -n 19), never copy footage to the Mac: the building's upload is ~30 KB/s.
 7. Broken pictures (Wi-Fi loss leaves part of the frame white, patterned or smeared, sometimes for minutes;
    two false alarms on 2026-12-04) never reach detection. Source reads the camera with PyAV: after any
    decoder complaint, frames are skipped until a keyframe decodes without one (keyframes can arrive
@@ -73,6 +87,11 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    2026-12-04. So when the whole view differs from the background (median > 10), the background
    follows the picture for 4 s while the switch settles. min_object_size 0.02 (was 0.003).
    Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
+   Shadows (Watcher.same_ground): before alerting, the ground's texture at the spot is compared with the
+   background (gradient correlation, -1..1). A shadow keeps the asphalt's grain and stains (>= 0.5 = not an
+   object; then the whole visible changed patch is learned, never pixels behind a visitor); an object covers
+   them (~0). 2026-12-05: pickup's shadow leaving scored 0.72, pasted items <= 0.07. Fails safe: flat or noisy
+   (night) ground scores low, so it alerts. Limit: see-through items (wire rack) may pass as ground.
 
 ## Status (prototype, not tuned)
 - Tested only on one 20 s recording of a real incident (person leaves a red chair by the dumpster).
@@ -115,3 +134,5 @@ python tests/check_zone_follow.py   # real watch loop on a made-up video: dumpst
 python tests/check_media.py   # clip/snapshot/phone-photo checks at full camera size; run after media changes
 python tests/check_photo_check.py   # photo check before alerts: real objects alert, broken video does not
 python tests/check_broken_frames.py   # broken-picture safeguard (half-white frames after lost Wi-Fi packets)
+python tests/check_car_door.py   # parked car's open door and a dog are not dumping; items on the dumpster still are
+python tests/check_shadow.py   # shadows coming/going are not dumping; plain, textured and dark items still are

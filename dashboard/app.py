@@ -316,7 +316,8 @@ def list_events(limit=20, offset=0):
     d = events_dir()
     if not d.is_dir():
         return []
-    names = sorted((p.name for p in d.glob("*.jpg") if MEDIA_NAME.match(p.name)), reverse=True)
+    names = sorted((p.name for p in d.glob("*.jpg") if MEDIA_NAME.match(p.name)
+                    and not p.name.endswith("_why.jpg")), reverse=True)   # *_why.jpg: DumpWatch's reasoning
     rows, labels = csv_rows(), load_labels()
     out = []
     for n in names[offset:offset + limit]:

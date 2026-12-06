@@ -127,3 +127,5 @@ recording:
   quality_crf: 26           # H.264 quality: lower = sharper and bigger (23 ~ 1.7x size)
   warn_mb: 50               # log a warning if a clip is bigger than this
   keep_days: 90             # delete snapshots/clips older than this (events.csv is kept); null = never
+  camera_footage_minutes: 5   # after a dumping or dumpster-out-of-place alert, copy the camera's own SD-card
+                            # recordings from this many minutes before to after (~150 MB); 0 = off
