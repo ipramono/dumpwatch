@@ -5,7 +5,7 @@ item next to the dumpster, it sends a phone alert (ntfy), plays a siren/voice wa
 a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Setup
-- Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4608x1728 H.265,
+- Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4096x1536 H.265 at 6 fps, 3072 kbps (since 2026-12-08, was 4608x1728 at 10 fps; 3072 is the lowest bitrate offered; a resolution change needs a DumpWatch restart: the zone crop is fixed in pixels at start),
   RTSP + HTTPS on; HTTP, RTMP, ONVIF, FTP off). Its own floodlight and siren can be driven via
   its local HTTPS API (not built; owner chose alerts only). Replaces the Wyze Cam v3 as the source.
 - Site-specific details (building, domain, Wi-Fi, IPs, PC login, team) are in CLAUDE.local.md, which is
@@ -20,9 +20,11 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Files
 - dumpwatch.py: main program (camera input, YOLO detection, dumping logic, recording)
+- ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
-  (status + live photo, events with clips and Real/False labels, Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
+  (status + live photo, events (card shows the why picture, normal look | at the alert, with a "Play video" link; snapshot when no why picture)
+  with "Item left behind"/"Nothing there" answers (stored as real/false), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
   one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
   when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
   adjust either, draw by hand, or keep; one Save for both; model unloaded after 10 min idle; "Get alerts on your phone" card (ntfy:
@@ -44,17 +46,34 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 ## How detection works
 1. The zone plus a margin is cropped from the frame and zoomed, so a far dumpster still has enough pixels.
 2. YOLO (yolo11s, predict mode, not track; run by OpenVINO when detection.openvino, ~310 ms/frame on
-   the PC vs ~800 with PyTorch) finds people and vehicles. Their boxes are masked
+   the PC vs ~800 with PyTorch) finds people, dogs/cats and vehicles. Their boxes are masked
    and stay masked for 2 s after the AI loses them.
-3. `Fixtures`: non-person detections that stay put (dumpster or bins misread as "truck", parked
-   cars) count as scenery. When a long-parked vehicle leaves, its spot is reset in the background.
+3. `Fixtures`: detections that stay put (dumpster or bins misread as "truck", parked cars) count as
+   scenery; people and animals never do. When a long-parked vehicle leaves, its spot is reset in the
+   background. A parked vehicle's box growing >10% (door/trunk open) hides only the added part
+   (2026-12-05 false alarm: tenant's pickup beside the dumpster opened its door into the zone, plus
+   their dog); not for fixtures touching the dumpster outline, so items dumped against it still alert.
 4. Colour difference against a learned background, kept per pixel. A new region that stays still
    for persist_seconds and is at least min_object_size of the zone area means dumping.
    persist_seconds=5 (was 8; the owner mainly wants furniture/mattresses caught, quickly).
 6. Phone: the alert (snapshot) goes out at once; a few seconds later a quick clip of the seconds
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
    measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
-   No reliable Reolink app deep link exists; push.live_view_url is optional.
+   No reliable Reolink app deep link exists; push.live_view_url is optional. push.dashboard_url: tapping any
+   notification opens the dashboard (ntfy Click header; since 2026-12-08).
+   Camera footage (CameraFootage): after a dumping or dumpster-out-of-place alert, the camera's own
+   SD-card recordings (full quality, recording.camera_footage_minutes = 5 before to after, ~150 MB) are copied
+   to events/camera/<time>_<kind>/, because the 64 GB card overwrites itself after ~4 days. Queued as
+   .pending files (survive restarts), fetched once the 'after' part exists, overlapping alerts share one
+   copy, download limited to 0.5 MB/s: faster downloads broke the live video over this Wi-Fi (2026-12-05).
+   Not copied when the AI check called every alert in it broken video (2026-12-09: 1.6 GB in one night, all
+   broken-video false alarms; the footage stays on the card ~4 days).
+   The camera's Download command needs unencoded '/' in the file path (404 otherwise).
+   Why picture: with each dumping alert, events/<time>_dumping_why.jpg shows the background DumpWatch compared
+   against next to the picture at the alert (zoomed zone view, objects boxed with their texture score), so the
+   cause of a false alarm is visible without replaying footage (2026-12-05: a dog and headlight glare learned
+   into the background took hours of replays to find). Not listed as events on the dashboard.
+   Investigate on the PC (nice -n 19), never copy footage to the Mac: the building's upload is ~30 KB/s.
 7. Broken pictures (Wi-Fi loss leaves part of the frame white, patterned or smeared, sometimes for minutes;
    two false alarms on 2026-12-04) never reach detection. Source reads the camera with PyAV: after any
    decoder complaint, frames are skipped until a keyframe decodes without one (keyframes can arrive
@@ -63,16 +82,39 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    (2026-12-05 00:38: purple blocks in a small part of the frame became the background -> false alarm).
    Broken 5 s -> reconnect; picture check finds no clean picture for 90 s -> new normal. Without PyAV,
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
+9. AI second opinion (ai_check.py, config ai_check, watch-only since 2026-12-08): after each dumping alert, Claude
+   (Sonnet 5.5 chosen by the owner, ~$0.015 per alert; Opus 5.5 ~$0.03) judges the why picture: dumping / not_dumping / unsure plus the cause
+   (broken video, lighting, visitor, dumpster moved). Never blocks or delays an alert; the verdict is saved as
+   events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
+   events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
+   the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key
+   is put in config.yaml by the owner. Audit past alerts on the PC: .venv/bin/python ai_check.py <event folders>
+   (skips already-judged ones).
 8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one
    complete JPEG, ~4 s) is compared with the video at the object's spot. Match -> alert; no match -> the
-   video was broken, no alert, and the photo becomes the background. Person/vehicle at the spot in the
-   photo, or no photo -> alert anyway. Live check 2026-12-04: photo and video same size, 367/368 spots match.
+   video was broken, no alert, and the photo becomes the background. Person/animal at the spot in the
+   photo, or no photo -> alert anyway (vehicles don't count since 2026-12-09: the dumpster/bins read as a "truck"
+   in daylight let 13 broken-video alarms through). Live check 2026-12-04: photo and video same size, 367/368 spots match.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
    means a lighting change, and the background is reset. At night the camera flips between colour
    (its floodlight on) and infrared; in infrared the pickup mirror's shadow caused 9 false alarms on
    2026-12-04. So when the whole view differs from the background (median > 10), the background
-   follows the picture for 4 s while the switch settles. min_object_size 0.02 (was 0.003).
+   follows the picture while the switch settles: until it has held still for 4 s (max 30 s; moving people and
+   vehicles don't count). 2026-12-06 14:59: two broken-video bursts 4 s apart looked like a lighting change and
+   the fixed 4 s window ended on the second one, so garbage became the background (seen at once in the why
+   picture). tests/check_glitch_burst.py.
+   Background check by photo (since 2026-12-09; that night 11 of 13 alerts were garbage frozen into the background
+   when the picture settled): right after settling, the camera photo (always whole) is fetched; wherever the
+   background differs from it (never behind a visitor), the photo's look is taken. Dumping alerts wait for it
+   (max Watcher.PHOTO_WAIT_S = 12 s per try). Photo differs in > 30% of the view (light changed again) or none came:
+   a fresh photo 3 s later, 3 tries in all, then alert as before.
+   Saved clips are re-compressed: broken-video events don't replay from them. min_object_size 0.02 (was 0.003).
    Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
+   Shadows (Watcher.same_ground): before alerting, the ground's texture at the spot is compared with the
+   background (gradient correlation, -1..1). A shadow keeps the asphalt's grain and stains (>= 0.5 = not an
+   object; then the whole visible changed patch is learned, never pixels behind a visitor); an object covers
+   them (~0). 2026-12-05: pickup's shadow leaving scored 0.72, pasted items <= 0.07. Fails safe: flat or noisy
+   (night) ground scores low, so it alerts. Limit: see-through items (wire rack) may pass as ground.
 
 ## Status (prototype, not tuned)
 - Tested only on one 20 s recording of a real incident (person leaves a red chair by the dumpster).
@@ -115,3 +157,6 @@ python tests/check_zone_follow.py   # real watch loop on a made-up video: dumpst
 python tests/check_media.py   # clip/snapshot/phone-photo checks at full camera size; run after media changes
 python tests/check_photo_check.py   # photo check before alerts: real objects alert, broken video does not
 python tests/check_broken_frames.py   # broken-picture safeguard (half-white frames after lost Wi-Fi packets)
+python tests/check_car_door.py   # parked car's open door and a dog are not dumping; items on the dumpster still are
+python tests/check_shadow.py   # shadows coming/going are not dumping; plain, textured and dark items still are
+python tests/check_glitch_burst.py   # broken-video bursts are never learned as the background

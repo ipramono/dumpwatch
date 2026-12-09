@@ -85,6 +85,7 @@ alarms:
     command_topic: dumpwatch-cmd-CHANGE-ME   # private topic the "Sound siren" button posts to; keep it secret
     quick_clip: true        # right after a dumping alert, send the seconds before it (the drop) as a
                             # short phone video (~1-2 MB, arrives a few seconds after the photo)
+    dashboard_url: null     # e.g. https://watch.your-domain.example : tapping a notification opens the dashboard
     live_view_url: null     # optional "Live view" button on dumping alerts. Reolink has no official
                             # link into its app (iOS removed it); put one here if you find one that works
 
@@ -119,6 +120,12 @@ alarms:
     off_url: null
     on_seconds: 120
 
+ai_check:                    # AI second opinion on each dumping alert (ai_check.py). Watch-only: the alert goes
+                             # out unchanged; the verdict shows on the dashboard and in events/ai_check.csv
+  enabled: false
+  api_key: ""                # Anthropic API key (console.anthropic.com); put it here yourself, never in git
+  model: claude-sonnet-5-5   # ~$0.015 per alert (claude-opus-5-5: ~$0.03, sharper)
+
 recording:
   folder: events
   pre_seconds: 15           # video kept from before the event
@@ -127,3 +134,5 @@ recording:
   quality_crf: 26           # H.264 quality: lower = sharper and bigger (23 ~ 1.7x size)
   warn_mb: 50               # log a warning if a clip is bigger than this
   keep_days: 90             # delete snapshots/clips older than this (events.csv is kept); null = never
+  camera_footage_minutes: 5   # after a dumping or dumpster-out-of-place alert, copy the camera's own SD-card
+                            # recordings from this many minutes before to after (~150 MB); 0 = off

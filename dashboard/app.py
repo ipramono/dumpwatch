@@ -1,6 +1,6 @@
 """DumpWatch dashboard: one simple page for everyone who looks after the dumpster.
 
-Status and a live photo, the latest events (photo, clip, "Real dumping" / "False alarm"),
+Status and a live photo, the latest events (photo, clip, "Item left behind" / "Nothing there"),
 Sound siren, Pause / Resume, and "Fix the zone" / "Fix the dumpster" by tapping corners on a
 fresh photo. Every change is logged (who, when) and backed up.
 
@@ -308,7 +308,7 @@ def csv_rows():
     return rows
 
 
-KIND_TEXT = {"dumping": "Possible dumping", "dumpster_misplaced": "Dumpster out of place",
+KIND_TEXT = {"dumping": "To check: new object by the dumpster", "dumpster_misplaced": "Dumpster out of place",
              "dumpster_back": "Dumpster back in place"}
 
 
@@ -316,7 +316,8 @@ def list_events(limit=20, offset=0):
     d = events_dir()
     if not d.is_dir():
         return []
-    names = sorted((p.name for p in d.glob("*.jpg") if MEDIA_NAME.match(p.name)), reverse=True)
+    names = sorted((p.name for p in d.glob("*.jpg") if MEDIA_NAME.match(p.name)
+                    and not p.name.endswith("_why.jpg")), reverse=True)   # *_why.jpg: DumpWatch's reasoning
     rows, labels = csv_rows(), load_labels()
     out = []
     for n in names[offset:offset + limit]:
@@ -326,10 +327,18 @@ def list_events(limit=20, offset=0):
         clip = f"{stem}_phone.mp4" if (d / f"{stem}_phone.mp4").exists() else (
             f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None)
         full = f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None
-        items = (rows.get(n, {}).get("items") or "").replace("unknown object", "an object")
+        items = (rows.get(n, {}).get("items") or "").replace("unknown object", "").strip(", ")
+        ai = None                                       # AI second opinion (ai_check.py), watch-only
+        if (d / f"{stem}_ai.json").exists():
+            try:
+                a = json.loads((d / f"{stem}_ai.json").read_text())
+                ai = {k: a.get(k, "") for k in ("verdict", "item", "reason")}
+            except ValueError:
+                pass
         out.append({"name": n, "kind": kind, "title": KIND_TEXT.get(kind, kind.replace("_", " ")),
                     "items": items, "when": t.strftime("%a %-d %b, %-I:%M %p"), "iso": t.isoformat(),
-                    "clip": clip, "full_clip": full, "label": labels.get(n)})
+                    "clip": clip, "full_clip": full, "label": labels.get(n), "ai": ai,
+                    "why": f"{stem}_why.jpg" if (d / f"{stem}_why.jpg").exists() else None})
     return out
 
 
@@ -405,7 +414,12 @@ def live_jpg():
 def api_events():
     off = max(0, request.args.get("offset", 0, type=int))
     evs = list_events(limit=21, offset=off)
-    return jsonify(events=evs[:20], more=len(evs) > 20)
+    out = dict(events=evs[:20], more=len(evs) > 20)
+    if off == 0:                      # AI check vs people's Real/False answers, over every alert on the page's list
+        both = [e for e in list_events(limit=10000) if e["kind"] == "dumping" and e["ai"] and e["label"]]
+        out["ai_score"] = {"marked": len(both), "agree": sum(
+            1 for e in both if (e["ai"]["verdict"], e["label"]["label"]) in (("dumping", "real"), ("not_dumping", "false")))}
+    return jsonify(out)
 
 
 @app.route("/media/<name>")
@@ -433,7 +447,7 @@ def thumb(name):
         img = cv2.imread(str(src))
         if img is None:
             abort(404)
-        s = 800 / img.shape[1]
+        s = (1400 if name.endswith("_why.jpg") else 800) / img.shape[1]   # why: two pictures side by side
         cv2.imwrite(str(t), cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA),
                     [cv2.IMWRITE_JPEG_QUALITY, 75])
     return send_file(t, max_age=3600)

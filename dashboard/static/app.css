@@ -114,9 +114,11 @@ h2 { font-size: 1.15rem; font-weight: 700; letter-spacing: -.015em; margin: .1re
 .event { background: var(--card); border-radius: var(--radius); margin-bottom: 1rem; overflow: hidden;
          box-shadow: var(--shadow); border: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
 .event img, .event video { display: block; width: 100%; background: #05070b; }
+.event .caption { font-size: .78rem; color: var(--muted); padding: .35rem 1rem 0; }
 .event .body { padding: .85rem 1rem 1rem; }
 .event .title { font-weight: 700; letter-spacing: -.01em; }
 .event .when { color: var(--muted); font-size: .88rem; }
+.event .ai { font-size: .88rem; margin-top: .3rem; color: var(--muted); }
 .event .links { display: flex; gap: 1.1rem; margin: .45rem 0 .2rem; font-size: .88rem; font-weight: 600; }
 .event .links a { color: var(--accent); text-decoration: none; }
 .event .verdict { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px; margin-top: .7rem;

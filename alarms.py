@@ -12,6 +12,7 @@ import subprocess
 import threading
 import wave
 from pathlib import Path
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -125,6 +126,52 @@ class ReolinkSiren:
             return r.content
         return self._session(go)
 
+    def recordings(self, start, end) -> list[dict]:
+        """The camera's SD-card recordings (full-quality stream) between two datetimes,
+        as {"name", "start", "end", "size"}. The camera searches one day at a time."""
+        def stamp(d):
+            return {"year": d.year, "mon": d.month, "day": d.day, "hour": d.hour, "min": d.minute,
+                    "sec": d.second}
+
+        def go(tok):
+            found, day = [], start
+            while day <= end:
+                day_end = min(end, day.replace(hour=23, minute=59, second=59))
+                v = self._call("Search", {"Search": {"channel": 0, "onlyStatus": 0, "streamType": "main",
+                                                     "StartTime": stamp(day), "EndTime": stamp(day_end)}}, tok)
+                for f in v.get("SearchResult", {}).get("File", []) or []:
+                    s, e = f["StartTime"], f["EndTime"]
+                    found.append({"name": f["name"], "size": int(f.get("size", 0)),
+                                  "start": dt.datetime(s["year"], s["mon"], s["day"], s["hour"], s["min"], s["sec"]),
+                                  "end": dt.datetime(e["year"], e["mon"], e["day"], e["hour"], e["min"], e["sec"])})
+                day = (day + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0)
+            return found
+        return self._session(go)
+
+    def download(self, name: str, dest: Path, max_mb_per_s: float = 0.5):
+        """Copy one SD-card recording to dest. Speed-limited, so the live video over the same
+        Wi-Fi keeps flowing. Written to a .part file first: dest only exists when complete."""
+        def go(tok):
+            part = dest.with_suffix(dest.suffix + ".part")
+            # the camera answers 404 when the slashes in the path are %2F-encoded, so build the query by hand
+            q = (f"?cmd=Download&source={quote(name, safe='/')}&output={quote(Path(name).name)}"
+                 f"&token={tok}")
+            with requests.get(self.url + q, verify=False, timeout=60, stream=True) as r:
+                r.raise_for_status()
+                t0, got = time.time(), 0
+                with open(part, "wb") as out:
+                    for chunk in r.iter_content(1 << 16):
+                        out.write(chunk)
+                        got += len(chunk)
+                        ahead = got / (max_mb_per_s * 1048576) - (time.time() - t0)
+                        if ahead > 0:
+                            time.sleep(ahead)
+            if got == 0:
+                part.unlink(missing_ok=True)
+                raise RuntimeError(f"the camera sent nothing for {name}")
+            part.rename(dest)
+        self._session(go)
+
     def set_day_night(self, mode: str):
         """mode: "Auto", "Color" or "Black&White" (infrared)."""
         def go(tok):
@@ -171,13 +218,13 @@ class Alarms:
             self._bg(self._camera_siren)
         elif self._ask_mode():
             actions = self._siren_button()
-            note = "Check the photo. Tap Sound siren if this is dumping."
+            note = "If someone is leaving items, tap Sound siren."
         if note:
             detail = f"{detail} {note}"
         live = self.cfg.get("push", {}).get("live_view_url")
         if live:                                   # ntfy allows up to 3 buttons
             actions = "; ".join(a for a in (actions, f"view, Live view, {live}, clear=false") if a)
-        self._bg(self._push, "Illegal dumping detected", detail, snapshot, "urgent", actions)
+        self._bg(self._push, "Please check the dumpster", detail, snapshot, "urgent", actions)
         self._bg(self._light_on)
         self._bg(self._siren, self.cfg.get("siren", {}).get("dumping_message", ""), True)
 
@@ -306,6 +353,8 @@ class Alarms:
             return
         url = p.get("server", "https://ntfy.sh").rstrip("/") + "/" + p["topic"]
         headers = {"Title": title, "Priority": priority, "Tags": tags}
+        if p.get("dashboard_url"):                 # tapping the notification opens the dashboard
+            headers["Click"] = p["dashboard_url"]
         if actions:
             headers["Actions"] = actions
         if p.get("token"):

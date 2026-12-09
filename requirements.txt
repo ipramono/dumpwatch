@@ -11,3 +11,4 @@ waitress   # dashboard web server
 pyjwt[crypto]   # dashboard: checks Cloudflare Access sign-in tokens
 segno           # QR code on the dashboard (alerts sign-up)
 av              # camera stream decoding: tells when video data was lost (broken frames)
+anthropic       # AI second opinion on dumping alerts (ai_check.py)
