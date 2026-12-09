@@ -328,9 +328,16 @@ def list_events(limit=20, offset=0):
             f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None)
         full = f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None
         items = (rows.get(n, {}).get("items") or "").replace("unknown object", "an object")
+        ai = None                                       # AI second opinion (ai_check.py), watch-only
+        if (d / f"{stem}_ai.json").exists():
+            try:
+                a = json.loads((d / f"{stem}_ai.json").read_text())
+                ai = {k: a.get(k, "") for k in ("verdict", "item", "reason")}
+            except ValueError:
+                pass
         out.append({"name": n, "kind": kind, "title": KIND_TEXT.get(kind, kind.replace("_", " ")),
                     "items": items, "when": t.strftime("%a %-d %b, %-I:%M %p"), "iso": t.isoformat(),
-                    "clip": clip, "full_clip": full, "label": labels.get(n)})
+                    "clip": clip, "full_clip": full, "label": labels.get(n), "ai": ai})
     return out
 
 
@@ -406,7 +413,12 @@ def live_jpg():
 def api_events():
     off = max(0, request.args.get("offset", 0, type=int))
     evs = list_events(limit=21, offset=off)
-    return jsonify(events=evs[:20], more=len(evs) > 20)
+    out = dict(events=evs[:20], more=len(evs) > 20)
+    if off == 0:                      # AI check vs people's Real/False answers, over every alert on the page's list
+        both = [e for e in list_events(limit=10000) if e["kind"] == "dumping" and e["ai"] and e["label"]]
+        out["ai_score"] = {"marked": len(both), "agree": sum(
+            1 for e in both if (e["ai"]["verdict"], e["label"]["label"]) in (("dumping", "real"), ("not_dumping", "false")))}
+    return jsonify(out)
 
 
 @app.route("/media/<name>")

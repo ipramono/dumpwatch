@@ -5,7 +5,7 @@ item next to the dumpster, it sends a phone alert (ntfy), plays a siren/voice wa
 a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Setup
-- Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4608x1728 H.265,
+- Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4096x1536 H.265 at 6 fps, 3072 kbps (since 2026-12-08, was 4608x1728 at 10 fps; 3072 is the lowest bitrate offered; a resolution change needs a DumpWatch restart: the zone crop is fixed in pixels at start),
   RTSP + HTTPS on; HTTP, RTMP, ONVIF, FTP off). Its own floodlight and siren can be driven via
   its local HTTPS API (not built; owner chose alerts only). Replaces the Wyze Cam v3 as the source.
 - Site-specific details (building, domain, Wi-Fi, IPs, PC login, team) are in CLAUDE.local.md, which is
@@ -20,6 +20,7 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Files
 - dumpwatch.py: main program (camera input, YOLO detection, dumping logic, recording)
+- ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
   (status + live photo, events with clips and Real/False labels, Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
@@ -77,6 +78,14 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    (2026-12-05 00:38: purple blocks in a small part of the frame became the background -> false alarm).
    Broken 5 s -> reconnect; picture check finds no clean picture for 90 s -> new normal. Without PyAV,
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
+9. AI second opinion (ai_check.py, config ai_check, watch-only since 2026-12-08): after each dumping alert, Claude
+   (Sonnet 5.5 chosen by the owner, ~$0.015 per alert; Opus 5.5 ~$0.03) judges the why picture: dumping / not_dumping / unsure plus the cause
+   (broken video, lighting, visitor, dumpster moved). Never blocks or delays an alert; the verdict is saved as
+   events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
+   events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
+   the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key
+   is put in config.yaml by the owner. Audit past alerts on the PC: .venv/bin/python ai_check.py <event folders>
+   (skips already-judged ones).
 8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one
    complete JPEG, ~4 s) is compared with the video at the object's spot. Match -> alert; no match -> the
    video was broken, no alert, and the photo becomes the background. Person/vehicle at the spot in the

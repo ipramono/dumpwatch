@@ -119,6 +119,12 @@ alarms:
     off_url: null
     on_seconds: 120
 
+ai_check:                    # AI second opinion on each dumping alert (ai_check.py). Watch-only: the alert goes
+                             # out unchanged; the verdict shows on the dashboard and in events/ai_check.csv
+  enabled: false
+  api_key: ""                # Anthropic API key (console.anthropic.com); put it here yourself, never in git
+  model: claude-sonnet-5-5   # ~$0.015 per alert (claude-opus-5-5: ~$0.03, sharper)
+
 recording:
   folder: events
   pre_seconds: 15           # video kept from before the event

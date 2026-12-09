@@ -1489,6 +1489,14 @@ def run(args, cfg):
         footage = CameraFootage(ReolinkSiren(cam_api), events_dir, rec_cfg["camera_footage_minutes"],
                                 rec_cfg.get("keep_days"))
     armed_spec = cfg.get("schedule", {}).get("armed_hours")
+    ai = None                       # AI second opinion on dumping alerts: watch-only, never changes an alert
+    if not src.is_file and cfg.get("ai_check", {}).get("enabled"):
+        try:
+            from ai_check import AICheck
+            ai = AICheck(cfg["ai_check"], events_dir)
+            log.info("AI check on (%s, watch-only)", ai.model)
+        except Exception as e:
+            log.warning("AI check off: %s", e)
 
     frame, t = None, None
     while frame is None:
@@ -1692,6 +1700,8 @@ def run(args, cfg):
                 if alarms:
                     if ev.kind == "dumping":
                         alarms.dumping(snap, detail, ev.visitor_seen)
+                        if ai and ev.why is not None:
+                            ai.request(name)
                         if footage:
                             footage.request("dumping")
                         if before and alarms.wants_video():

@@ -117,6 +117,7 @@ h2 { font-size: 1.15rem; font-weight: 700; letter-spacing: -.015em; margin: .1re
 .event .body { padding: .85rem 1rem 1rem; }
 .event .title { font-weight: 700; letter-spacing: -.01em; }
 .event .when { color: var(--muted); font-size: .88rem; }
+.event .ai { font-size: .88rem; margin-top: .3rem; color: var(--muted); }
 .event .links { display: flex; gap: 1.1rem; margin: .45rem 0 .2rem; font-size: .88rem; font-weight: 600; }
 .event .links a { color: var(--accent); text-decoration: none; }
 .event .verdict { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px; margin-top: .7rem;

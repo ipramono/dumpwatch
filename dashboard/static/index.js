@@ -106,6 +106,11 @@ async function loadEvents(more) {
   const d = await getJSON(`/api/events?offset=${offset}`);
   const box = document.getElementById("events");
   if (!more) box.innerHTML = "";
+  if (d.ai_score) {                     // how often the AI check matched what people marked
+    const s = d.ai_score, el = document.getElementById("ai-score");
+    el.hidden = !s.marked;
+    el.textContent = `AI check agreed with your answer on ${s.agree} of ${s.marked} marked alerts.`;
+  }
   if (!d.events.length && !more) box.innerHTML = '<p class="muted">No events yet.</p>';
   for (const e of d.events) box.appendChild(eventCard(e));
   offset += d.events.length;
@@ -123,6 +128,7 @@ function eventCard(e) {
     <div class="body">
       <div class="title">${esc(e.title)}${e.items ? ": " + esc(e.items) : ""}</div>
       <div class="when">${esc(e.when)}</div>
+      ${e.ai ? `<div class="ai">AI check: ${esc({dumping: "dumping", not_dumping: "not dumping", unsure: "unsure"}[e.ai.verdict] || e.ai.verdict)}${e.ai.item ? " (" + esc(e.ai.item) + ")" : ""}. ${esc(e.ai.reason)}</div>` : ""}
       <div class="links"><a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
         ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
       ${dumping ? `<div class="verdict">
