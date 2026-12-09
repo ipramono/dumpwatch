@@ -75,6 +75,53 @@ dump[180:250, 150:260] = (40, 40, 200)
 hits, _ = run(burst[:4] + [(ground, 15), (dump, 30)])
 check(bool(hits), "item dropped after a broken burst: alert")
 
+# 2026-12-09 night (11 false alarms): the lighting changed and the picture settled on a frame with a frozen
+# garbage patch, so garbage became the background; the clean picture afterwards alerted. Now the
+# background is checked against a camera photo (always whole) right after it settles.
+patch = darker.copy()
+patch[170:240, 60:220] = garbage[170:240, 60:220]
+night = [(ground, 20), (patch, 6), (darker, 40)]
+
+
+def run_photo(frames, photo, delay=2.0):
+    """Like run(), with the camera photo arriving `delay` s after the watcher asks for it (None: never)."""
+    w = Watcher({"persist_seconds": 5, "min_object_size": 0.02, "diff_threshold": 30}, (H, W), ZONE)
+    w.use_photo = True
+    seq = [p for p, secs in frames for _ in range(int(secs * 2))]
+    hits, asked, repaired = [], None, None
+    for i, pic in enumerate(seq):
+        t = i / 2
+        noisy = np.clip(pic + rng.normal(0, 2, pic.shape), 0, 255).astype(np.uint8)
+        if any(e.kind == "dumping" for e in w.update(noisy, [], t)):
+            hits.append(t)
+        if w.needs_photo:
+            w.needs_photo, asked = False, t
+        if asked is not None and photo is not None and t - asked >= delay:
+            pic = photo.pop(0) if isinstance(photo, list) else photo
+            repaired, asked = w.repair_with_photo(pic), None
+            if isinstance(photo, list) and not photo:
+                photo = None
+        elif asked is not None and photo is None and t - asked >= delay:
+            w.photo_failed()
+            asked = None
+    return hits, repaired
+
+
+hits, _ = run(night)
+check(bool(hits), f"(without the photo check this pattern alerts: {hits})")
+hits, share = run_photo(night, darker)
+check(hits == [], f"background settled on broken video, photo repairs it: no alert ({hits}, repaired {share:.2f})")
+hits, _ = run_photo(night[:2] + [(darker, 4), (item, 30)], darker, delay=8)   # photo taken before the drop, slow to arrive
+check(bool(hits), f"item dropped while waiting for the photo: still alerts ({hits})")
+hits, _ = run_photo(night[:2] + [(darker, 10), (item, 30)], darker)
+check(bool(hits), f"item dropped after the repair: alerts ({hits})")
+hits, share = run_photo(night, [ground, darker])          # first photo: light had changed again; retry works
+check(hits == [], f"first photo unusable, fresh photo repairs it: no alert ({hits}, repaired {share:.2f})")
+hits, _ = run_photo(night, [ground, ground, ground])
+check(bool(hits), f"no usable photo after 3 tries: alerts as before ({hits})")
+hits, _ = run_photo(night, None)
+check(bool(hits), f"no photo from the camera: alerts as before, only later ({hits})")
+
 print()
 print("ALL CHECKS PASSED" if not failures else f"{len(failures)} FAILED")
 sys.exit(1 if failures else 0)

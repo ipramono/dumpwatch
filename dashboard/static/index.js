@@ -13,7 +13,7 @@ async function loadStatus() {
     return;
   }
   const s = status;
-  if (s.service === "active" && s.camera) setBanner("ok", "Watching ✓", `${s.dumping_today} possible dumping today`);
+  if (s.service === "active" && s.camera) setBanner("ok", "Watching ✓", `${s.dumping_today} to check today`);
   else if (s.service === "active") setBanner("bad", "Camera offline ✗", "DumpWatch is running but can't reach the camera.");
   else if (s.service === "inactive" || s.service === "failed") {
     const who = s.paused_by ? ` by ${s.paused_by.who} at ${niceTime(s.paused_by.at)}` : "";
@@ -109,7 +109,7 @@ async function loadEvents(more) {
   if (d.ai_score) {                     // how often the AI check matched what people marked
     const s = d.ai_score, el = document.getElementById("ai-score");
     el.hidden = !s.marked;
-    el.textContent = `AI check agreed with your answer on ${s.agree} of ${s.marked} marked alerts.`;
+    el.textContent = `The AI's second look matched what you found on ${s.agree} of ${s.marked} alerts.`;
   }
   if (!d.events.length && !more) box.innerHTML = '<p class="muted">No events yet.</p>';
   for (const e of d.events) box.appendChild(eventCard(e));
@@ -128,12 +128,12 @@ function eventCard(e) {
     <div class="body">
       <div class="title">${esc(e.title)}${e.items ? ": " + esc(e.items) : ""}</div>
       <div class="when">${esc(e.when)}</div>
-      ${e.ai ? `<div class="ai">AI check: ${esc({dumping: "dumping", not_dumping: "not dumping", unsure: "unsure"}[e.ai.verdict] || e.ai.verdict)}${e.ai.item ? " (" + esc(e.ai.item) + ")" : ""}. ${esc(e.ai.reason)}</div>` : ""}
+      ${e.ai ? `<div class="ai">AI second look: ${esc({dumping: "likely an item left behind", not_dumping: "likely nothing there", unsure: "not sure"}[e.ai.verdict] || e.ai.verdict)}${e.ai.item ? " (" + esc(e.ai.item) + ")" : ""}. ${esc(e.ai.reason)}</div>` : ""}
       <div class="links"><a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
         ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
       ${dumping ? `<div class="verdict">
-        <button class="btn real" data-l="real">Real dumping</button>
-        <button class="btn false" data-l="false">False alarm</button></div>
+        <button class="btn real" data-l="real">Item left behind</button>
+        <button class="btn false" data-l="false">Nothing there</button></div>
         <div class="labelled"></div>` : ""}
     </div>`;
   if (dumping) {

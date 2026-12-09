@@ -218,13 +218,13 @@ class Alarms:
             self._bg(self._camera_siren)
         elif self._ask_mode():
             actions = self._siren_button()
-            note = "Check the photo. Tap Sound siren if this is dumping."
+            note = "If someone is leaving items, tap Sound siren."
         if note:
             detail = f"{detail} {note}"
         live = self.cfg.get("push", {}).get("live_view_url")
         if live:                                   # ntfy allows up to 3 buttons
             actions = "; ".join(a for a in (actions, f"view, Live view, {live}, clear=false") if a)
-        self._bg(self._push, "Illegal dumping detected", detail, snapshot, "urgent", actions)
+        self._bg(self._push, "Please check the dumpster", detail, snapshot, "urgent", actions)
         self._bg(self._light_on)
         self._bg(self._siren, self.cfg.get("siren", {}).get("dumping_message", ""), True)
 
@@ -353,6 +353,8 @@ class Alarms:
             return
         url = p.get("server", "https://ntfy.sh").rstrip("/") + "/" + p["topic"]
         headers = {"Title": title, "Priority": priority, "Tags": tags}
+        if p.get("dashboard_url"):                 # tapping the notification opens the dashboard
+            headers["Click"] = p["dashboard_url"]
         if actions:
             headers["Actions"] = actions
         if p.get("token"):

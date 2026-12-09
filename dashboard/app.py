@@ -1,6 +1,6 @@
 """DumpWatch dashboard: one simple page for everyone who looks after the dumpster.
 
-Status and a live photo, the latest events (photo, clip, "Real dumping" / "False alarm"),
+Status and a live photo, the latest events (photo, clip, "Item left behind" / "Nothing there"),
 Sound siren, Pause / Resume, and "Fix the zone" / "Fix the dumpster" by tapping corners on a
 fresh photo. Every change is logged (who, when) and backed up.
 
@@ -308,7 +308,7 @@ def csv_rows():
     return rows
 
 
-KIND_TEXT = {"dumping": "Possible dumping", "dumpster_misplaced": "Dumpster out of place",
+KIND_TEXT = {"dumping": "To check: new object by the dumpster", "dumpster_misplaced": "Dumpster out of place",
              "dumpster_back": "Dumpster back in place"}
 
 

@@ -76,6 +76,16 @@ check("black block in video only (broken)", BLACK_BLOCK, jpeg(GROUND), False)
 check("gray pattern in video only (broken)", PATTERN, jpeg(GROUND), False)
 check("white area in video only (broken)", MATTRESS, jpeg(GROUND), False)
 check("person standing at the spot in the photo", CHAIR, jpeg(GROUND), True, detector=person_at_spot)
+
+
+def truck_at_spot(_pic):
+    """The dumpster/bins misread as a "truck" in daylight (2026-12-09)."""
+    x, y, w, h = BOX
+    return [dw.Det(7, (x - 30, y - 30, x + w + 30, y + h + 30), 0.6)]
+
+
+check("dumpster read as a truck in the photo, video broken: no alert", CHAIR, jpeg(GROUND), False,
+      detector=truck_at_spot)
 check("camera does not answer: alert anyway", BLACK_BLOCK, want=True, fetch=fail)
 check("camera sends garbage bytes: alert anyway", BLACK_BLOCK, b"not a jpeg", True)
 small = cv2.resize(CHAIR, (W // 2, H // 2))

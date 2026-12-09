@@ -23,7 +23,7 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 - ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
-  (status + live photo, events with clips and Real/False labels, Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
+  (status + live photo, events with clips and "Item left behind"/"Nothing there" answers (stored as real/false), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
   one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
   when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
   adjust either, draw by hand, or keep; one Save for both; model unloaded after 10 min idle; "Get alerts on your phone" card (ntfy:
@@ -58,12 +58,15 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 6. Phone: the alert (snapshot) goes out at once; a few seconds later a quick clip of the seconds
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
    measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
-   No reliable Reolink app deep link exists; push.live_view_url is optional.
+   No reliable Reolink app deep link exists; push.live_view_url is optional. push.dashboard_url: tapping any
+   notification opens the dashboard (ntfy Click header; since 2026-12-08).
    Camera footage (CameraFootage): after a dumping or dumpster-out-of-place alert, the camera's own
    SD-card recordings (full quality, recording.camera_footage_minutes = 5 before to after, ~150 MB) are copied
    to events/camera/<time>_<kind>/, because the 64 GB card overwrites itself after ~4 days. Queued as
    .pending files (survive restarts), fetched once the 'after' part exists, overlapping alerts share one
    copy, download limited to 0.5 MB/s: faster downloads broke the live video over this Wi-Fi (2026-12-05).
+   Not copied when the AI check called every alert in it broken video (2026-12-09: 1.6 GB in one night, all
+   broken-video false alarms; the footage stays on the card ~4 days).
    The camera's Download command needs unencoded '/' in the file path (404 otherwise).
    Why picture: with each dumping alert, events/<time>_dumping_why.jpg shows the background DumpWatch compared
    against next to the picture at the alert (zoomed zone view, objects boxed with their texture score), so the
@@ -88,8 +91,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    (skips already-judged ones).
 8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one
    complete JPEG, ~4 s) is compared with the video at the object's spot. Match -> alert; no match -> the
-   video was broken, no alert, and the photo becomes the background. Person/vehicle at the spot in the
-   photo, or no photo -> alert anyway. Live check 2026-12-04: photo and video same size, 367/368 spots match.
+   video was broken, no alert, and the photo becomes the background. Person/animal at the spot in the
+   photo, or no photo -> alert anyway (vehicles don't count since 2026-12-09: the dumpster/bins read as a "truck"
+   in daylight let 13 broken-video alarms through). Live check 2026-12-04: photo and video same size, 367/368 spots match.
 5. The background adapts slowly to daylight only when nobody is around. A large sudden change
    means a lighting change, and the background is reset. At night the camera flips between colour
    (its floodlight on) and infrared; in infrared the pickup mirror's shadow caused 9 false alarms on
@@ -97,7 +101,13 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    follows the picture while the switch settles: until it has held still for 4 s (max 30 s; moving people and
    vehicles don't count). 2026-12-06 14:59: two broken-video bursts 4 s apart looked like a lighting change and
    the fixed 4 s window ended on the second one, so garbage became the background (seen at once in the why
-   picture). tests/check_glitch_burst.py. Saved clips are re-compressed: broken-video events don't replay from them. min_object_size 0.02 (was 0.003).
+   picture). tests/check_glitch_burst.py.
+   Background check by photo (since 2026-12-09; that night 11 of 13 alerts were garbage frozen into the background
+   when the picture settled): right after settling, the camera photo (always whole) is fetched; wherever the
+   background differs from it (never behind a visitor), the photo's look is taken. Dumping alerts wait for it
+   (max Watcher.PHOTO_WAIT_S = 12 s per try). Photo differs in > 30% of the view (light changed again) or none came:
+   a fresh photo 3 s later, 3 tries in all, then alert as before.
+   Saved clips are re-compressed: broken-video events don't replay from them. min_object_size 0.02 (was 0.003).
    Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
    Shadows (Watcher.same_ground): before alerting, the ground's texture at the spot is compared with the
    background (gradient correlation, -1..1). A shadow keeps the asphalt's grain and stains (>= 0.5 = not an
