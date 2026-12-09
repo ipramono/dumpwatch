@@ -327,7 +327,7 @@ def list_events(limit=20, offset=0):
         clip = f"{stem}_phone.mp4" if (d / f"{stem}_phone.mp4").exists() else (
             f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None)
         full = f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None
-        items = (rows.get(n, {}).get("items") or "").replace("unknown object", "an object")
+        items = (rows.get(n, {}).get("items") or "").replace("unknown object", "").strip(", ")
         ai = None                                       # AI second opinion (ai_check.py), watch-only
         if (d / f"{stem}_ai.json").exists():
             try:
@@ -337,7 +337,8 @@ def list_events(limit=20, offset=0):
                 pass
         out.append({"name": n, "kind": kind, "title": KIND_TEXT.get(kind, kind.replace("_", " ")),
                     "items": items, "when": t.strftime("%a %-d %b, %-I:%M %p"), "iso": t.isoformat(),
-                    "clip": clip, "full_clip": full, "label": labels.get(n), "ai": ai})
+                    "clip": clip, "full_clip": full, "label": labels.get(n), "ai": ai,
+                    "why": f"{stem}_why.jpg" if (d / f"{stem}_why.jpg").exists() else None})
     return out
 
 
@@ -446,7 +447,7 @@ def thumb(name):
         img = cv2.imread(str(src))
         if img is None:
             abort(404)
-        s = 800 / img.shape[1]
+        s = (1400 if name.endswith("_why.jpg") else 800) / img.shape[1]   # why: two pictures side by side
         cv2.imwrite(str(t), cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA),
                     [cv2.IMWRITE_JPEG_QUALITY, 75])
     return send_file(t, max_age=3600)

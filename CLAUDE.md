@@ -23,7 +23,8 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 - ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
-  (status + live photo, events with clips and "Item left behind"/"Nothing there" answers (stored as real/false), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
+  (status + live photo, events (card shows the why picture, normal look | at the alert, with a "Play video" link; snapshot when no why picture)
+  with "Item left behind"/"Nothing there" answers (stored as real/false), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
   one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
   when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
   adjust either, draw by hand, or keep; one Save for both; model unloaded after 10 min idle; "Get alerts on your phone" card (ntfy:

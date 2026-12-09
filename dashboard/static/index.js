@@ -120,22 +120,35 @@ async function loadEvents(more) {
 function eventCard(e) {
   const el = document.createElement("article");
   el.className = "event";
-  const media = e.clip
-    ? `<video controls playsinline preload="none" poster="/thumb/${esc(e.name)}" src="/media/${esc(e.clip)}"></video>`
-    : `<a href="/media/${esc(e.name)}"><img loading="lazy" src="/thumb/${esc(e.name)}" alt="Snapshot"></a>`;
+  // The still that caused the alert (normal look | at the alert, zoomed, red box = what changed);
+  // the video only when asked for (2026-12-09: the owner found the clip hard to check).
+  const still = e.why || e.name;
+  const media = `<div class="media"><a href="/media/${esc(still)}" target="_blank"><img loading="lazy" src="/thumb/${esc(still)}"
+      alt="${e.why ? "Normal look and the moment of the alert" : "Snapshot"}"></a></div>
+    ${e.why ? `<div class="caption">Left: normal look. Right: at the alert. Red box: what changed.</div>` : ""}`;
   const dumping = e.kind === "dumping";
   el.innerHTML = `${media}
     <div class="body">
       <div class="title">${esc(e.title)}${e.items ? ": " + esc(e.items) : ""}</div>
       <div class="when">${esc(e.when)}</div>
       ${e.ai ? `<div class="ai">AI second look: ${esc({dumping: "likely an item left behind", not_dumping: "likely nothing there", unsure: "not sure"}[e.ai.verdict] || e.ai.verdict)}${e.ai.item ? " (" + esc(e.ai.item) + ")" : ""}. ${esc(e.ai.reason)}</div>` : ""}
-      <div class="links"><a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
+      <div class="links">${e.clip ? `<a href="#" class="play">▶ Play video</a>` : ""}
+        <a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
         ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
       ${dumping ? `<div class="verdict">
         <button class="btn real" data-l="real">Item left behind</button>
         <button class="btn false" data-l="false">Nothing there</button></div>
         <div class="labelled"></div>` : ""}
     </div>`;
+  const play = el.querySelector(".play");
+  if (play) play.addEventListener("click", ev => {
+    ev.preventDefault();
+    el.querySelector(".media").innerHTML =
+      `<video controls playsinline autoplay src="/media/${esc(e.clip)}"></video>`;
+    const cap = el.querySelector(".caption");
+    if (cap) cap.remove();
+    play.remove();
+  });
   if (dumping) {
     const show = lab => {
       el.querySelectorAll(".verdict .btn").forEach(b => b.classList.toggle("on", !!lab && b.dataset.l === lab.label));
