@@ -97,7 +97,8 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    saved as events/<name>_visit.jpg and sent as a second image (one picture can't tell a tenant from a scavenger;
    4 over the visit could, 12/12 study). Dashboard card: one "AI commentary" (index.js aiCommentary): what the person did, then the outcome
    (dumpster full, bags beside it / illegal dumping / garbage pickup or building staff / suspicious: going through
-   the trash / normal use / likely a false alarm: <cause>). Never blocks or delays an alert; the verdict is saved as
+   the trash / normal use / likely a false alarm: <cause>); outcomes that need a look in bold red, softer ones
+   (dumpster full, not sure) in bold amber. Never blocks or delays an alert; the verdict is saved as
    events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
    events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
    the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key

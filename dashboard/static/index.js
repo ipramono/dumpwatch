@@ -118,7 +118,8 @@ async function loadEvents(more) {
 }
 
 // AI commentary (ai_check.py, watch-only): one text, what the person did first, then the outcome.
-// Built here from the AI's fields so every card reads the same way.
+// Built here from the AI's fields so every card reads the same way. Returns [what they did, outcome,
+// highlight]: "bad" (bold red) when it needs a look, "warn" (bold amber) for softer ones, "" otherwise.
 function aiCommentary(ai) {
   const cap = t => t ? t.charAt(0).toUpperCase() + t.slice(1).replace(/\.$/, "") + ". " : "";
   const item = ai.item ? ` (${ai.item})` : "";
@@ -127,19 +128,26 @@ function aiCommentary(ai) {
   if (note && !/^(a|an|the|one|two|three|some|someone|people|person|they|he|she|[0-9])\b/i.test(note))
     note = "Someone " + note.charAt(0).toLowerCase() + note.slice(1);   // older notes start with the verb
   const did = someone ? cap(note) || "Someone was there. " : ai.verdict === "dumping" ? "" : "Nobody there. ";
-  let outcome;
+  let outcome, level = "";
   if (ai.verdict === "dumping" && ai.dumpster_full)
-    outcome = `Dumpster full, bags left beside it${item}: an extra pickup may be needed.`;
-  else if (ai.verdict === "dumping") outcome = `Looks like illegal dumping: something was left behind${item}.`;
+    [outcome, level] = [`Dumpster full, bags left beside it${item}: an extra pickup may be needed.`, "warn"];
+  else if (ai.verdict === "dumping") [outcome, level] = [`Looks like illegal dumping: something was left behind${item}.`, "bad"];
   else if (ai.person === "service") outcome = "Garbage pickup or building staff.";
-  else if (ai.person === "going_through_trash") outcome = "Suspicious: looks like someone going through the trash.";
-  else if (ai.person === "dumping") outcome = "May be illegal dumping: please check the photo.";
-  else if (ai.verdict === "unsure" || ai.person === "unsure") outcome = "Not sure what happened: please check the photo.";
+  else if (ai.person === "going_through_trash")
+    [outcome, level] = ["Suspicious: looks like someone going through the trash.", "bad"];
+  else if (ai.person === "dumping") [outcome, level] = ["May be illegal dumping: please check the photo.", "bad"];
+  else if (ai.verdict === "unsure" || ai.person === "unsure")
+    [outcome, level] = ["Not sure what happened: please check the photo.", "warn"];
   else if (someone) outcome = /nothing left/i.test(note) ? "Normal use." : "Normal use, nothing left behind.";
   else outcome = "Likely a false alarm" + ({broken_video: ": broken video from weak Wi-Fi.",
     lighting_or_shadow: ": a change of light or shadow.", person_animal_or_vehicle: ": something passing by.",
     dumpster_or_bins_moved: ": the dumpster or bins moved."}[ai.cause] || `. ${cap(ai.reason).trim()}`);
-  return did + outcome;
+  return [did, outcome, level];
+}
+
+function aiCommentaryHtml(ai) {
+  const [did, outcome, level] = aiCommentary(ai);
+  return esc(did) + (level ? `<strong class="flag ${level}">${esc(outcome)}</strong>` : esc(outcome));
 }
 
 function eventCard(e) {
@@ -156,7 +164,7 @@ function eventCard(e) {
     <div class="body">
       <div class="title">${esc(e.title)}${e.items ? ": " + esc(e.items) : ""}</div>
       <div class="when">${esc(e.when)}</div>
-      ${e.ai ? `<div class="ai">AI commentary: ${esc(aiCommentary(e.ai))}</div>` : ""}
+      ${e.ai ? `<div class="ai">AI commentary: ${aiCommentaryHtml(e.ai)}</div>` : ""}
       <div class="links">${e.clip ? `<a href="#" class="play">▶ Play video</a>` : ""}
         <a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
         ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
