@@ -29,3 +29,5 @@ runs/
 # site-specific details (building, network, people): never in git
 CLAUDE.local.md
 *.local.md
+# camera certificate fingerprint (per camera; learned on the PC)
+camera_cert.sha256
