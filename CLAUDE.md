@@ -91,7 +91,13 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
 9. AI second opinion (ai_check.py, config ai_check, watch-only since 2026-12-08): after each dumping alert, Claude
    (Sonnet 5.5 chosen by the owner, ~$0.015 per alert; Opus 5.5 ~$0.03) judges the why picture: dumping / not_dumping / unsure plus the cause
-   (broken video, lighting, visitor, dumpster moved). Never blocks or delays an alert; the verdict is saved as
+   (broken video, lighting, visitor, dumpster moved), plus what any person did (person: normal_use / service /
+   going_through_trash / dumping / unsure, a short person_note, and dumpster_full). For that, VisitPictures keeps a zone picture
+   every 3 s while a person is seen (last 3 min); with each dumping alert 4 of them spread over the latest visit are
+   saved as events/<name>_visit.jpg and sent as a second image (one picture can't tell a tenant from a scavenger;
+   4 over the visit could, 12/12 study). Dashboard card: one "AI commentary" (index.js aiCommentary): what the person did, then the outcome
+   (dumpster full, bags beside it / illegal dumping / garbage pickup or building staff / suspicious: going through
+   the trash / normal use / likely a false alarm: <cause>). Never blocks or delays an alert; the verdict is saved as
    events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
    events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
    the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key
@@ -110,6 +116,12 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    vehicles don't count). 2026-12-06 14:59: two broken-video bursts 4 s apart looked like a lighting change and
    the fixed 4 s window ended on the second one, so garbage became the background (seen at once in the why
    picture). tests/check_glitch_burst.py.
+   Visitors during the switch (since 2026-12-13; 12/11 21:38: floodlight came on as a tenant walked up, the tenant
+   was copied into the background and the bare dumpster panel alerted when they stepped aside; an item put down
+   during the switch would have been learned and missed): spots a person/vehicle covers while the background follows
+   the picture stay unknown (Watcher.unknown; never photo-repaired, no confirmed copy saved while any exist). When
+   the visitor steps off, a spot gets the photo-confirmed look of the same light mode if the rest of the zone matches
+   it (median <= 10), else the picture as it is. tests/check_visitor_light.py.
    Background check by photo (since 2026-12-09; that night 11 of 13 alerts were garbage frozen into the background
    when the picture settled): right after settling, the camera photo (always whole) is fetched; wherever the
    background differs from it (never behind a visitor), the photo's look is taken. Dumping alerts wait for it
@@ -180,3 +192,4 @@ python tests/check_car_door.py   # parked car's open door and a dog are not dump
 python tests/check_shadow.py   # shadows coming/going are not dumping; plain, textured and dark items still are
 python tests/check_glitch_burst.py   # broken-video bursts are never learned as the background
 python tests/check_camera_find.py   # camera found at a new IP by its certificate, config updated, restart
+python tests/check_visitor_light.py   # a visitor there while the floodlight switches is never learned; items they leave still alert

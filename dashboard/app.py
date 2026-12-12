@@ -317,7 +317,7 @@ def list_events(limit=20, offset=0):
     if not d.is_dir():
         return []
     names = sorted((p.name for p in d.glob("*.jpg") if MEDIA_NAME.match(p.name)
-                    and not p.name.endswith("_why.jpg")), reverse=True)   # *_why.jpg: DumpWatch's reasoning
+                    and not p.name.endswith(("_why.jpg", "_visit.jpg"))), reverse=True)   # pictures for the AI
     rows, labels = csv_rows(), load_labels()
     out = []
     for n in names[offset:offset + limit]:
@@ -332,7 +332,8 @@ def list_events(limit=20, offset=0):
         if (d / f"{stem}_ai.json").exists():
             try:
                 a = json.loads((d / f"{stem}_ai.json").read_text())
-                ai = {k: a.get(k, "") for k in ("verdict", "item", "reason")}
+                ai = {k: a.get(k, "") for k in ("verdict", "item", "reason", "person", "person_note",
+                                                     "dumpster_full")}
             except ValueError:
                 pass
         out.append({"name": n, "kind": kind, "title": KIND_TEXT.get(kind, kind.replace("_", " ")),

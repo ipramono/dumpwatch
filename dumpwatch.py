@@ -436,6 +436,11 @@ class Watcher:
         self.next_confirm = None   # time of the next routine photo check
         self.routine = False       # the photo being fetched is a routine check
         self.last_seen_t = -1e9    # last time any person/vehicle was seen
+        # Background pixels copied during a lighting settle while a visitor covered them: not known yet.
+        # 2026-12-11 21:38: the floodlight came on as a tenant walked up, the settle copied the tenant into the
+        # background, and the bare dumpster panel alerted once they stepped aside. Worse, an item carried in
+        # during the switch would have been learned as normal. Filled in once the visitor steps off them.
+        self.unknown = np.zeros((self.h, self.w), bool)
         self.prev_small = None
         self.persist = np.zeros((self.h, self.w), np.float32)
         self.changed = np.zeros((self.h, self.w), np.uint8)
@@ -480,10 +485,12 @@ class Watcher:
         if share > self.PHOTO_MAX:
             self.photo_failed()
             return -1.0
+        bad &= ~self.unknown                       # where a visitor stood: filled in when they step off
         self.ref[bad] = pic[bad]
         self.persist[bad] = 0
-        self.confirmed[self.light_mode(pic)] = self.ref.copy()
-        self.confirmed_t[self.light_mode(pic)] = self.last_t
+        if not self.unknown.any():                 # a copy with a visitor in it would hide what they leave
+            self.confirmed[self.light_mode(pic)] = self.ref.copy()
+            self.confirmed_t[self.light_mode(pic)] = self.last_t
         self.routine = False
         if not self.needs_photo:                   # (a newer settle still waits for its own photo)
             self.hold_until = -1e9
@@ -528,6 +535,32 @@ class Watcher:
         age = (self.last_t or 0) - (self.confirmed_t.get(mode) or 0)
         self.last_match = (share, age, mode)
         return share >= self.CONFIRMED_MATCH
+
+    def fill_unknown(self, img, occ):
+        """Spots copied into the background during a lighting settle while a visitor stood there (self.unknown):
+        once the visitor has stepped off one, give it the empty look from the last photo-confirmed background
+        if that was taken in the same light as now, so anything left there differs from it and alerts as
+        usual. Without such a copy, take the picture as it is then (an item put down right there during the
+        light change is then missed, as before)."""
+        free = self.unknown & (occ == 0)
+        if not free.any():
+            return
+        self.unknown &= ~free
+        self.persist[free] = 0
+        conf = self.confirmed.get(self.light_mode(img))
+        if conf is not None and conf.shape == self.ref.shape:
+            seen = (self.zone > 0) & ~self.unknown & (occ == 0) & ~free   # the rest of the zone: same light?
+            if seen.sum() > 0.2 * self.zone_px:
+                diff = cv2.absdiff(img, cv2.convertScaleAbs(conf))
+                if diff.ndim == 3:
+                    diff = diff.max(axis=2)
+                if np.median(diff[seen]) <= self.LIGHT_SHIFT:
+                    self.ref[free] = conf[free]
+                    return
+        if (free & (self.zone > 0)).any():
+            log.info("Where a visitor stood during the light change: no photo-confirmed look for this light, "
+                     "taking the picture as it is")
+        self.ref[free] = img[free]
 
     def confirmed_picture(self, img, blobs):
         """Side by side: the photo-confirmed background (left) and now (right), for checking a decision."""
@@ -588,6 +621,13 @@ class Watcher:
             self.ref = gray.astype(np.float32)
             return events
 
+        # People/vehicles hide what's behind them: don't judge those pixels
+        # (kept for 2 s after the AI last saw them, because it misses frames)
+        visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
+        self.recent_boxes = [(b, s) for b, s in self.recent_boxes if t - s <= 2.0]
+        self.recent_boxes += [(d.box, t) for d in visitors]
+        occ = self._occlusion()
+
         # The whole picture differs from the background: the camera switched colour <-> infrared, its
         # floodlight went on/off, or dusk. Lighting, not dumping: follow the picture while it settles.
         small = [cv2.resize(x, (48, 32), interpolation=cv2.INTER_AREA).astype(np.float32) for x in (gray, self.ref)]
@@ -613,6 +653,7 @@ class Watcher:
                 self.settle_until = t + self.SETTLE_S
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
+            self.unknown |= occ > 0                 # copied with a visitor in front: not the empty look
             return events
         if self.settle_start is not None and self.use_photo:
             # The picture just settled and the background is a video frame, which on weak Wi-Fi can be
@@ -621,7 +662,7 @@ class Watcher:
             self.needs_photo, self.hold_until, self.photo_tries, self.routine = True, t + self.PHOTO_WAIT_S, 0, False
         self.settle_start = None
 
-        visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
+        self.fill_unknown(gray, occ)
         in_zone = [d for d in visitors if self.box_in_zone(d.box)]
         if in_zone:
             self.last_visitor_t = t
@@ -633,12 +674,6 @@ class Watcher:
             # background): no alerts held, no retries if it fails.
             self.needs_photo, self.routine = True, True
             self.next_confirm = t + self.CONFIRM_EVERY_S
-
-        # People/vehicles hide what's behind them: don't judge those pixels
-        # (kept for 2 s after the AI last saw them, because it misses frames)
-        self.recent_boxes = [(b, s) for b, s in self.recent_boxes if t - s <= 2.0]
-        self.recent_boxes += [(d.box, t) for d in visitors]
-        occ = self._occlusion()
 
         # Colour difference (largest of B, G, R) so a red chair on grey asphalt still stands out
         diff = cv2.absdiff(gray, cv2.convertScaleAbs(self.ref))
@@ -656,6 +691,7 @@ class Watcher:
             log.info("Large lighting change, refreshing background")
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
+            self.unknown |= occ > 0
             self.settle_until = t + self.SETTLE_S
             return events
 
@@ -1415,6 +1451,48 @@ class CameraFootage:
                 log.info("Deleted camera footage %s (older than %s days)", d.name, self.keep_days)
 
 
+class VisitPictures:
+    """While a person is in view, keeps a zoomed zone picture every few seconds (last few minutes). With a
+    dumping alert, 4 of them spread over the visit go to the AI check, so it can say what the person did:
+    from one picture it can't tell a tenant from someone going through the trash; from 4 over the visit it
+    could (2026-12-12 offline study: the 12/11 07:54 scavenger vs a tenant with a box)."""
+    EVERY_S = 3.0     # one picture per this many seconds while a person is seen
+    KEEP_S = 180.0    # how far back
+    GAP_S = 30.0      # nobody for this long: a new visit
+    N = 4
+
+    def __init__(self):
+        self.pics = collections.deque()     # (t, clock time, jpeg)
+
+    def add(self, img, dets, t):
+        if not any(d.cls == 0 for d in dets) or (self.pics and t - self.pics[-1][0] < self.EVERY_S):
+            return
+        self.pics.append((t, dt.datetime.now(), cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1]))
+        while self.pics and t - self.pics[0][0] > self.KEEP_S:
+            self.pics.popleft()
+
+    def strip(self, t):
+        """The latest visit (ending at most KEEP_S before t) as N pictures side by side, oldest left, each with
+        its time; None if nobody was seen."""
+        visit = []
+        for p in reversed(self.pics):
+            if t - p[0] > self.KEEP_S or (visit and visit[-1][0] - p[0] > self.GAP_S):
+                break
+            visit.append(p)
+        if not visit:
+            return None
+        visit.reverse()
+        pick = [visit[i] for i in sorted({round(k * (len(visit) - 1) / max(1, self.N - 1)) for k in range(self.N)})]
+        tiles = []
+        for _, clock, jpg in pick:
+            img = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+            label = clock.strftime("%H:%M:%S")
+            cv2.putText(img, label, (6, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4)
+            cv2.putText(img, label, (6, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+            tiles.append(img)
+        return np.hstack(tiles)
+
+
 def phone_clip(frames, path: Path, fps: float, max_width: int = 1280, crf: int = 30) -> Path | None:
     """Small MP4 for the phone from [(t, jpeg), ...] (the seconds before an alarm, which show
     the drop). About 1-2 MB, so ntfy.sh accepts it. Returns None if it could not be made."""
@@ -1720,6 +1798,7 @@ def run(args, cfg):
         except Exception as e:
             log.warning("AI check off: %s", e)
 
+    visits = VisitPictures()
     frame, t = None, None
     while frame is None:
         frame, t = src.read()
@@ -1806,6 +1885,7 @@ def run(args, cfg):
             small = view.crop(frame)
             blurred = cv2.GaussianBlur(small, (5, 5), 0)
             dets, departed = fixtures.filter(detector(small), t)
+            visits.add(small, dets, t)
             for box in departed:
                 watcher.reset_region(box, blurred)
             events = watcher.update(blurred, dets, t)
@@ -1961,6 +2041,9 @@ def run(args, cfg):
                     snap = None
                 if ev.why is not None:
                     cv2.imwrite(str(events_dir / f"{name}_why.jpg"), ev.why, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                visit = visits.strip(t) if ev.kind == "dumping" else None
+                if visit is not None:               # what the person did, for the AI check
+                    cv2.imwrite(str(events_dir / f"{name}_visit.jpg"), visit, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 if ev.confirmed is not None:        # for checking the photo-confirmed background decision
                     (events_dir / "debug").mkdir(exist_ok=True)
                     cv2.imwrite(str(events_dir / "debug" / f"{name}_confirmed.jpg"), ev.confirmed,
