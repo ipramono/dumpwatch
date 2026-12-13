@@ -122,6 +122,50 @@ check(bool(hits), f"no usable photo after 3 tries: alerts as before ({hits})")
 hits, _ = run_photo(night, None)
 check(bool(hits), f"no photo from the camera: alerts as before, only later ({hits})")
 
+# 2026-12-09 evening (7 of 7 alerts): garbage got into the background later, when the photo check could not
+# run (no usable photo, or during reconnects). The last photo-confirmed background (same light mode) shows
+# the spot is empty ground: no alert. A real item, or light that changed since, still alerts.
+again = night + [(ground, 20), (patch, 6), (darker, 40)]       # 2nd settle on garbage; no photo this time
+hits, _ = run(again)
+check(bool(hits), f"(without any photo check the 2nd settle alerts: {hits})")
+hits, _ = run_photo(again, [ground, darker])          # 1st photo: the routine check at start
+check(hits == [], f"garbage learned later, photo-confirmed background shows empty ground: no alert ({hits})")
+hits, _ = run_photo(night + [(ground, 20), (patch, 6), (darker, 10), (item, 30)], [ground, darker])
+check(bool(hits), f"item dropped on the spot after garbage was learned: still alerts ({hits})")
+brighter = np.clip(ground * 1.25, 0, 255).astype(np.uint8)
+bpatch = brighter.copy()
+bpatch[170:240, 60:220] = garbage[170:240, 60:220]
+hits, _ = run_photo(night + [(bpatch, 6), (brighter, 40)], [ground, darker])
+check(bool(hits), f"light changed since the confirmed background: alerts as before ({hits})")
+# Routine photo check right at start (and every 15 min, only with nobody around): a confirmed copy exists
+# without waiting for a lighting change.
+w = Watcher({"persist_seconds": 5, "min_object_size": 0.02, "diff_threshold": 30}, (H, W), ZONE)
+w.use_photo = True
+w.update(ground, [], 0.0)
+w.update(ground, [], 0.5)
+asked_at_start = w.needs_photo
+w.needs_photo = False
+w.repair_with_photo(ground)
+check(asked_at_start and "infrared" in w.confirmed, "routine photo check at start gives a confirmed copy")
+w.update(ground, [], 1.0)
+check(not w.needs_photo and w.hold_until < 0, "routine check holds no alerts and is not repeated at once")
+
+class Person:
+    cls, name, box = 0, "person", (20, 20, 60, 120)
+w2 = Watcher({"persist_seconds": 5, "min_object_size": 0.02, "diff_threshold": 30}, (H, W), ZONE)
+w2.use_photo = True
+w2.update(ground, [], 0.0)
+w2.update(ground, [Person()], 0.5)
+check(not w2.needs_photo, "no routine check while someone is around (nothing just dropped is learned)")
+w2.needs_photo = True; w2.routine = True; w2.needs_photo = False
+w2.photo_failed()
+check(not w2.needs_photo and w2.hold_until < 0, "a failed routine check: no retry, no alerts held")
+
+colour = ground.copy()
+colour[..., 2] = np.clip(colour[..., 2] * 1.6, 0, 255)          # same scene in colour: never compared with infrared
+check(Watcher.light_mode(colour) == "colour" and Watcher.light_mode(ground) == "infrared",
+      "colour and infrared pictures are told apart")
+
 print()
 print("ALL CHECKS PASSED" if not failures else f"{len(failures)} FAILED")
 sys.exit(1 if failures else 0)

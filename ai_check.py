@@ -43,7 +43,26 @@ stripes, parts of the picture shifted or repeated. If the left half is broken an
 Real dumping: an item on the ground (or leaning on the dumpster or bins) in the RIGHT half, inside or touching \
 a red box, that is not in the LEFT half.
 
+Also say whether the dumpster looks full: lid propped up by the load, or trash piled above the rim (dumpster_full). \
+Bags left beside a full dumpster usually mean it needs an extra pickup, not someone dumping on purpose.
+
 Decide whether this alert shows real dumping. Be strict: answer "dumping" only if you can see the item."""
+
+VISIT = """
+
+The SECOND image shows the person (or people) seen around the dumpster in the minutes up to the alert: {n} pictures of the same zoomed view, left to right in time order, time in the top-left corner. Residents normally walk up, open a lid, throw in a bag or a box, and leave within a minute. Say what the person did:
+- normal_use: putting trash or recycling in, closing a lid, walking past.
+- service: garbage pickup (a garbage truck emptying the dumpster or bins, its crew) or building staff (e.g. a worker \
+moving the bins, cleaning up).
+- going_through_trash: taking things OUT of the dumpster or bins, digging or rummaging inside, climbing onto the dumpster, propping lids open, loading a cart or bag with things from the bins.
+- dumping: leaving an item outside the dumpster (on the ground, against the dumpster or bins).
+- unsure: cannot tell from these pictures.
+Be strict: going_through_trash or dumping only if the pictures show it. In person_note, say in one plain sentence who did what, e.g. "A person put flattened boxes into the blue bins \
+and left"."""
+
+NO_VISIT = """
+
+Nobody was seen in the minutes before this alert, unless a person shows in the picture above: then judge what they are doing from it (one picture: say unsure unless it is clear). Nobody there: person = none."""
 
 SCHEMA = {
     "type": "object",
@@ -53,12 +72,26 @@ SCHEMA = {
                                              "person_animal_or_vehicle", "dumpster_or_bins_moved", "other"]},
         "item": {"type": "string", "description": "what was left, e.g. 'mattress', or '' if nothing"},
         "reason": {"type": "string", "description": "one short sentence"},
+        "person": {"type": "string", "enum": ["none", "normal_use", "service", "going_through_trash", "dumping",
+                                              "unsure"]},
+        "person_note": {"type": "string", "description": "what the person did, a few plain words, or ''"},
+        "dumpster_full": {"type": "boolean"},
     },
-    "required": ["verdict", "cause", "item", "reason"],
+    "required": ["verdict", "cause", "item", "reason", "person", "person_note", "dumpster_full"],
     "additionalProperties": False,
 }
 
-CSV_HEAD = ["time", "event", "model", "verdict", "cause", "item", "reason", "seconds", "input_tokens", "output_tokens"]
+CSV_HEAD = ["time", "event", "model", "verdict", "cause", "item", "reason", "person", "person_note", "dumpster_full",
+            "seconds", "input_tokens", "output_tokens"]
+
+
+def _jpeg_b64(path: Path, max_w: int = 1600) -> str:
+    img = cv2.imread(str(path))
+    if img is None:
+        raise ValueError(f"cannot read {path}")
+    if img.shape[1] > max_w:                                  # keep the upload small (~30 KB/s uplink)
+        img = cv2.resize(img, None, fx=max_w / img.shape[1], fy=max_w / img.shape[1], interpolation=cv2.INTER_AREA)
+    return base64.standard_b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1]).decode()
 
 
 class AICheck:
@@ -70,13 +103,16 @@ class AICheck:
         self.client = anthropic.Anthropic(api_key=cfg.get("api_key") or None, timeout=120.0)
         self.anthropic = anthropic
 
-    def judge(self, why_jpg: Path) -> dict:
-        img = cv2.imread(str(why_jpg))
-        if img is None:
-            raise ValueError(f"cannot read {why_jpg}")
-        if img.shape[1] > 1600:                                   # keep the upload small (~30 KB/s uplink)
-            img = cv2.resize(img, None, fx=1600 / img.shape[1], fy=1600 / img.shape[1], interpolation=cv2.INTER_AREA)
-        data = base64.standard_b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1]).decode()
+    def judge(self, why_jpg: Path, visit_jpg: Path = None, n_visit: int = 4) -> dict:
+        """visit_jpg: pictures of the person over the visit (VisitPictures.strip), if anyone was seen."""
+        content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                "data": _jpeg_b64(why_jpg)}}]
+        text = PROMPT + NO_VISIT
+        if visit_jpg is not None and Path(visit_jpg).exists():
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": _jpeg_b64(visit_jpg)}})
+            text = PROMPT + VISIT.format(n=n_visit)
+        content.append({"type": "text", "text": text})
         t0 = time.time()
         r = self.client.beta.messages.create(
             model=self.model,
@@ -84,13 +120,11 @@ class AICheck:
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",            # if the model declines, the API retries on a fallback model
             output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}},
-                {"type": "text", "text": PROMPT},
-            ]}],
+            messages=[{"role": "user", "content": content}],
         )
         if r.stop_reason == "refusal":
-            out = {"verdict": "unsure", "cause": "other", "item": "", "reason": "model declined"}
+            out = {"verdict": "unsure", "cause": "other", "item": "", "reason": "model declined",
+                   "person": "unsure", "person_note": "", "dumpster_full": False}
         else:
             out = json.loads(next(b.text for b in r.content if b.type == "text"))
         out.update(model=r.model, seconds=round(time.time() - t0, 1),
@@ -100,9 +134,18 @@ class AICheck:
     def judge_event(self, name: str, folder: Path = None) -> dict:
         """name like 20261208-190135_dumping; saves <name>_ai.json and a row in events/ai_check.csv."""
         folder = Path(folder or self.events_dir)
-        out = self.judge(folder / f"{name}_why.jpg")
+        out = self.judge(folder / f"{name}_why.jpg", folder / f"{name}_visit.jpg")
         (folder / f"{name}_ai.json").write_text(json.dumps(out, indent=1))
         path = self.events_dir / "ai_check.csv"
+        if path.exists():                                     # older file without the person columns: widen it
+            with open(path, newline="") as f:
+                r = csv.DictReader(f)
+                rows = list(r)
+            if r.fieldnames != CSV_HEAD:
+                with open(path, "w", newline="") as f:
+                    w = csv.DictWriter(f, CSV_HEAD, extrasaction="ignore", restval="")
+                    w.writeheader()
+                    w.writerows(rows)
         new = not path.exists()
         with open(path, "a", newline="") as f:
             w = csv.writer(f)
@@ -116,7 +159,8 @@ class AICheck:
         def go():
             try:
                 out = self.judge_event(name)
-                log.info("AI check %s: %s (%s) %s %s", name, out["verdict"], out["cause"], out["item"], out["reason"])
+                log.info("AI check %s: %s (%s) %s %s  person: %s %s", name, out["verdict"], out["cause"], out["item"],
+                         out["reason"], out.get("person"), out.get("person_note"))
             except Exception as e:                              # offline, no credit, bad key, ...
                 log.warning("AI check %s failed: %s", name, e)
         threading.Thread(target=go, name="ai-check", daemon=True).start()

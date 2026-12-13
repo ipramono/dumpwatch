@@ -13,7 +13,7 @@ rsync -avz --human-readable \
     --exclude 'ai-eval/' --exclude 'wyze-events/' --exclude 'wyze-bridge.env' --exclude 'anthropic.env' \
     --exclude 'dumpwatch.log' --exclude '*.wyze.*' --exclude 'sam2.1_*.pt' --exclude '.DS_Store' \
     --exclude 'zone.json' --exclude 'dumpster.json' --exclude 'dumpster_ref_*.png' --exclude 'zone_snapshot.jpg' \
-    --exclude 'setup-backups/' --exclude '*_openvino_model/' --exclude '.git/' --exclude 'config.yaml.bak*' --exclude '.cache/' --exclude 'dashboard_changes.jsonl' \
+    --exclude 'setup-backups/' --exclude '*_openvino_model/' --exclude '.git/' --exclude 'config.yaml' --exclude 'config.yaml.bak*' --exclude 'camera_cert.sha256' --exclude '.cache/' --exclude 'dashboard_changes.jsonl' \
     ./ "$TARGET:dumpwatch/"
 echo
 echo "Copied. On the PC:  cd ~/dumpwatch && bash deploy/install.sh"

@@ -77,6 +77,21 @@ with tempfile.TemporaryDirectory() as tmp:
     got = chk.update(scene(grey=True, dx=450), 1300, quiet=True)
     check(got == "moved", f"night, moved: {got}")
 
+    # 2026-12-09 23:39: broken video (mostly white) accepted as normal -> "missing"; the camera photo,
+    # always whole, shows it in place -> no alert. assess() looks at a picture without changing anything.
+    broken = scene()
+    broken[700:, :] = 250
+    before = (chk.status, chk.score, chk.found, dict(chk.spots))
+    r_broken, r_photo = chk.assess(broken), chk.assess(scene())
+    check(r_broken["status"] == "missing", f"broken white frame: {r_broken['status']} (score {r_broken['score']:.2f})")
+    check(r_photo["status"] == "in_place", f"camera photo of the same moment: {r_photo['status']} (score {r_photo['score']:.2f})")
+    check((chk.status, chk.score, chk.found, dict(chk.spots)) == before, "assess() changes nothing")
+    check(chk.assess(scene(dx=450))["status"] == "moved", "photo of a really moved dumpster: still 'moved'")
+    check(chk.assess(scene(present=False))["status"] == "missing", "photo without the dumpster: still 'missing'")
+    gone = dumpwatch.DumpsterCheck({"check_seconds": 0}, folder)
+    gone.poly, gone.active, gone.refs = chk.poly, True, {"day": chk.refs["day"]}
+    check(gone.assess(scene(grey=True)) is None, "photo in a light with no stored look: no judgement (alert as before)")
+
     # alert timing: 10 min out of place, nobody around for 2 min -> one alert, then "back"
     a = dumpwatch.DumpsterAlerts({"misplaced_minutes": 10, "quiet_seconds": 120})
     out = [a.update("moved", s, last_visitor_t=0) for s in range(0, 700, 2)]

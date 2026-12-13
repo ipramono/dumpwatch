@@ -6,13 +6,19 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Setup
 - Camera (since 2026-12-01): Reolink Elite Floodlight WiFi (180°, main stream 4096x1536 H.265 at 6 fps, 3072 kbps (since 2026-12-08, was 4608x1728 at 10 fps; 3072 is the lowest bitrate offered; a resolution change needs a DumpWatch restart: the zone crop is fixed in pixels at start),
-  RTSP + HTTPS on; HTTP, RTMP, ONVIF, FTP off). Its own floodlight and siren can be driven via
+  RTSP + HTTPS on; HTTP, RTMP, ONVIF, FTP off). DumpWatch reads the SUB stream (1536x576 H.264, ~1 Mbps) since 2026-12-10 00:10: the camera's 2.4 GHz
+  link is 1 bar / ~8 Mbps and the 3 Mbps main stream kept breaking (~3 reconnects/min); offline test on SD footage:
+  bag drop caught at the same moment, no extra false alerts (day + 2 night clips). Back: camera.source .../h265Preview_01_main. Its own floodlight and siren can be driven via
   its local HTTPS API (not built; owner chose alerts only). Replaces the Wyze Cam v3 as the source.
 - Site-specific details (building, domain, Wi-Fi, IPs, PC login, team) are in CLAUDE.local.md, which is
   not in git. Placeholders used here: <DOMAIN>, <PC_HOST> (user@host of the PC), <PC_USER>, <CAMERA_IP>.
-- Production: the PC is at the building on Wi-Fi only. The camera's IP may not be reserved in the
-  router: if it changes, DumpWatch sends "camera offline"; find the camera's MAC from the PC
-  (`ip neigh`) and update config.yaml. Changing the PC's Wi-Fi profile needs sudo.
+- Production: the PC is at the building on Wi-Fi only. The camera's IP is not reserved in the
+  router and changes when the Wi-Fi extender restarts (2026-12-09: 27 min without alerts). DumpWatch finds it
+  itself (camera_find.py): after 60 s unreachable it searches the /24 for the camera's HTTPS certificate
+  (fingerprint learned on each connect, camera_cert.sha256; the password is never sent while searching;
+  ~10-15 s), replaces the old IP in config.yaml (old copy config.yaml.bak-ip<n>) and restarts itself; again
+  every 2 min while unreachable. deploy/push.sh never copies config.yaml (the PC's copy may have been updated this way).
+  No fixed IPs: a wrong static setting on the camera or PC would need a site visit. Changing the PC's Wi-Fi profile needs sudo.
 - Team: an owner and a co-owner (docs/co-owner-setup.md). Both log in to the PC as <PC_USER> via
   Tailscale SSH. Shared decisions are kept in a SageOx team.
 - The Wyze Cam v3 and Wyze Floodlight Pro are assumed unused from 2026-12-01 (owner undecided).
@@ -20,6 +26,7 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 
 ## Files
 - dumpwatch.py: main program (camera input, YOLO detection, dumping logic, recording)
+- camera_find.py: finds the camera again when its IP changes (see Setup)
 - ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
@@ -84,7 +91,14 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    OpenCV reads the camera and only the picture check is used. Log hides the camera password.
 9. AI second opinion (ai_check.py, config ai_check, watch-only since 2026-12-08): after each dumping alert, Claude
    (Sonnet 5.5 chosen by the owner, ~$0.015 per alert; Opus 5.5 ~$0.03) judges the why picture: dumping / not_dumping / unsure plus the cause
-   (broken video, lighting, visitor, dumpster moved). Never blocks or delays an alert; the verdict is saved as
+   (broken video, lighting, visitor, dumpster moved), plus what any person did (person: normal_use / service /
+   going_through_trash / dumping / unsure, a short person_note, and dumpster_full). For that, VisitPictures keeps a zone picture
+   every 3 s while a person is seen (last 3 min); with each dumping alert 4 of them spread over the latest visit are
+   saved as events/<name>_visit.jpg and sent as a second image (one picture can't tell a tenant from a scavenger;
+   4 over the visit could, 12/12 study). Dashboard card: one "AI commentary" (index.js aiCommentary): what the person did, then the outcome
+   (dumpster full, bags beside it / illegal dumping / garbage pickup or building staff / suspicious: going through
+   the trash / normal use / likely a false alarm: <cause>); outcomes that need a look in bold red, softer ones
+   (dumpster full, not sure) in bold amber. Never blocks or delays an alert; the verdict is saved as
    events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
    events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
    the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key
@@ -103,11 +117,29 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    vehicles don't count). 2026-12-06 14:59: two broken-video bursts 4 s apart looked like a lighting change and
    the fixed 4 s window ended on the second one, so garbage became the background (seen at once in the why
    picture). tests/check_glitch_burst.py.
+   Visitors during the switch (since 2026-12-13; 12/11 21:38: floodlight came on as a tenant walked up, the tenant
+   was copied into the background and the bare dumpster panel alerted when they stepped aside; an item put down
+   during the switch would have been learned and missed): spots a person/vehicle covers while the background follows
+   the picture stay unknown (Watcher.unknown; never photo-repaired, no confirmed copy saved while any exist). When
+   the visitor steps off, a spot gets the photo-confirmed look of the same light mode if the rest of the zone matches
+   it (median <= 10), else the picture as it is. tests/check_visitor_light.py.
    Background check by photo (since 2026-12-09; that night 11 of 13 alerts were garbage frozen into the background
    when the picture settled): right after settling, the camera photo (always whole) is fetched; wherever the
    background differs from it (never behind a visitor), the photo's look is taken. Dumping alerts wait for it
    (max Watcher.PHOTO_WAIT_S = 12 s per try). Photo differs in > 30% of the view (light changed again) or none came:
    a fresh photo 3 s later, 3 tries in all, then alert as before.
+   Photo-confirmed background (since 2026-12-09 night: 7 of 7 evening alerts were garbage learned in later, when
+   the photo check could not run): each successful photo check keeps a copy of the background (one for colour, one
+   for infrared, Watcher.confirmed). Before a dumping alert, if the picture at the spot matches that copy
+   (>= 85% of the spot within diff_threshold), nothing new is there: the background is repaired, no alert. A real
+   item never matches the empty ground; no copy for the current light mode, or the light changed since -> alert as before.
+   Routine photo check right at start and every 15 min (Watcher.CONFIRM_EVERY_S), only when no person/vehicle was
+   seen for 60 s (so nothing just dropped is learned); holds no alerts, no retries; ~1.2 MB per photo.
+   Dumpster "out of place" alerts are checked the same way (since 2026-12-09 23:39: a mostly white broken frame,
+   accepted as normal after 90 s of broken video, read as "missing"): DumpsterCheck.assess() runs on the camera
+   photo first; dumpster in place there -> no alert (log "No alert: the dumpster is in place in the camera photo").
+   No photo, or no stored look for that light -> alert as before. Extra look dumpster_ref_night_lattice.png
+   (2026-12-09: building light throws the lattice fence's shadow on its front; the old night look scored 0.35-0.39).
    Saved clips are re-compressed: broken-video events don't replay from them. min_object_size 0.02 (was 0.003).
    Known limit: dark items on dark ground at night (infrared) barely differ and can be missed.
    Shadows (Watcher.same_ground): before alerting, the ground's texture at the spot is compared with the
@@ -160,3 +192,5 @@ python tests/check_broken_frames.py   # broken-picture safeguard (half-white fra
 python tests/check_car_door.py   # parked car's open door and a dog are not dumping; items on the dumpster still are
 python tests/check_shadow.py   # shadows coming/going are not dumping; plain, textured and dark items still are
 python tests/check_glitch_burst.py   # broken-video bursts are never learned as the background
+python tests/check_camera_find.py   # camera found at a new IP by its certificate, config updated, restart
+python tests/check_visitor_light.py   # a visitor there while the floodlight switches is never learned; items they leave still alert

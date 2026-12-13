@@ -84,6 +84,7 @@ class Event:
     labels: list = field(default_factory=list)
     visitor_seen: bool = True
     why: object = None             # picture: what DumpWatch took as normal vs what it saw (saved as *_why.jpg)
+    confirmed: object = None       # picture: photo-confirmed background vs now, when that check let it through
 
 
 # ---------------------------------------------------------------- video input
@@ -210,6 +211,10 @@ class Source:
     SKIP_AFTER_CONNECT_S = 3.0
     BROKEN_RECONNECT_S = 5.0
     GIVE_UP_S = 90.0
+    LOST_S = 60.0           # camera unreachable this long -> on_lost() (look for it at a new address)
+    LOST_AGAIN_S = 120.0     # search again this often while it stays unreachable
+    on_connected = None      # set by run(): called (in its own thread) after each connect
+    on_lost = None           # set by run(): called when the camera stays unreachable
 
     def __init__(self, src, fps: float):
         self.src = int(src) if str(src).isdigit() else str(src)
@@ -273,18 +278,28 @@ class Source:
             c.close()
 
     def _reader(self):
-        backoff = 2
+        backoff, failing_since, last_lost = 2, None, 0.0
         while True:
             try:
                 frames = self._connect()
             except Exception as e:
                 log.warning("Cannot open camera %s (%s), retrying in %ss", hide_password(str(self.src)),
                             e.__class__.__name__, backoff)
+                now = time.time()
+                failing_since = failing_since or now
+                if self.on_lost and now - failing_since >= self.LOST_S and now - last_lost >= self.LOST_AGAIN_S:
+                    last_lost = now
+                    try:
+                        self.on_lost()
+                    except Exception as e2:
+                        log.warning("Looking for the camera failed: %s", e2)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
                 continue
             log.info("Camera connected")
-            backoff = 2
+            backoff, failing_since = 2, None
+            if self.on_connected:
+                threading.Thread(target=self.on_connected, daemon=True).start()
             connected, last_note, skipped, why = time.time(), 0.0, collections.Counter(), "Camera stream dropped"
             try:
                 for frame, clean in frames:
@@ -389,6 +404,10 @@ class Watcher:
     PHOTO_MAX = 0.3    # photo differs from the background in more of the view than this: the light changed
                        # again meanwhile, don't repair from it
     PHOTO_TRIES = 3    # ... then try a fresh photo, this many in all (2026-12-09: 47 photos not used in a day)
+    CONFIRM_EVERY_S = 900   # also check the background against a photo this often (and right at start), so a
+                            # fresh confirmed copy exists for the light of the moment, not only after a settle
+    CONFIRMED_MATCH = 0.85  # the spot looks like the photo-confirmed background in this share of it: nothing new
+                            # is there, the background was broken (2026-12-09 evening: 7 of 7 alerts)
 
     def __init__(self, d: dict, shape, zone_pts):
         """zone_pts: polygon in pixels of the working image."""
@@ -411,6 +430,17 @@ class Watcher:
         self.needs_photo = False   # the background was just copied from video: check it against a photo
         self.hold_until = -1e9     # ... and hold dumping alerts until then
         self.photo_tries = 0
+        self.confirmed = {}        # "colour"/"infrared" -> background right after a camera photo confirmed it
+        self.confirmed_t = {}      # ... and when
+        self.last_match = None     # last confirmed-background comparison, for the log
+        self.next_confirm = None   # time of the next routine photo check
+        self.routine = False       # the photo being fetched is a routine check
+        self.last_seen_t = -1e9    # last time any person/vehicle was seen
+        # Background pixels copied during a lighting settle while a visitor covered them: not known yet.
+        # 2026-12-11 21:38: the floodlight came on as a tenant walked up, the settle copied the tenant into the
+        # background, and the bare dumpster panel alerted once they stepped aside. Worse, an item carried in
+        # during the switch would have been learned as normal. Filled in once the visitor steps off them.
+        self.unknown = np.zeros((self.h, self.w), bool)
         self.prev_small = None
         self.persist = np.zeros((self.h, self.w), np.float32)
         self.changed = np.zeros((self.h, self.w), np.uint8)
@@ -455,8 +485,13 @@ class Watcher:
         if share > self.PHOTO_MAX:
             self.photo_failed()
             return -1.0
+        bad &= ~self.unknown                       # where a visitor stood: filled in when they step off
         self.ref[bad] = pic[bad]
         self.persist[bad] = 0
+        if not self.unknown.any():                 # a copy with a visitor in it would hide what they leave
+            self.confirmed[self.light_mode(pic)] = self.ref.copy()
+            self.confirmed_t[self.light_mode(pic)] = self.last_t
+        self.routine = False
         if not self.needs_photo:                   # (a newer settle still waits for its own photo)
             self.hold_until = -1e9
         return share
@@ -464,12 +499,81 @@ class Watcher:
     def photo_failed(self):
         """The photo could not be used (none came, or the light changed again): ask for a fresh one,
         a few times, still holding alerts. After that, alerts go on as before."""
+        if self.routine:                           # a routine check just skips this round
+            self.routine = False
+            return
         self.photo_tries += 1
         if self.photo_tries < self.PHOTO_TRIES and self.last_t is not None:
             self.needs_photo = True
             self.hold_until = max(self.hold_until, self.last_t + self.PHOTO_WAIT_S)
         elif not self.needs_photo:
             self.hold_until = -1e9
+
+    @staticmethod
+    def light_mode(img) -> str:
+        """'infrared' (grey picture) or 'colour'. The two look too different to compare."""
+        if img.ndim == 2:
+            return "infrared"
+        small = cv2.resize(img, (64, 32), interpolation=cv2.INTER_AREA)
+        return "infrared" if np.median(cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1]) < 12 else "colour"
+
+    def matches_confirmed(self, img, mask) -> bool:
+        """True if the picture at `mask` looks like the last background a camera photo confirmed (same
+        light mode): then nothing new is there and the current background is what's wrong (garbage from
+        broken video learned in since). A real item never looks like the empty ground it covers. No
+        confirmed background, or the light has changed since: False, so the alert goes out as before.
+        self.last_match: (share that matched, seconds since confirmed, mode) for the log; None if no copy."""
+        mode = self.light_mode(img)
+        conf = self.confirmed.get(mode)
+        self.last_match = None
+        if conf is None or conf.shape[:2] != mask.shape or not mask.any():
+            return False
+        diff = cv2.absdiff(img, cv2.convertScaleAbs(conf))
+        if diff.ndim == 3:
+            diff = diff.max(axis=2)
+        share = float(np.mean(diff[mask] <= self.thr))
+        age = (self.last_t or 0) - (self.confirmed_t.get(mode) or 0)
+        self.last_match = (share, age, mode)
+        return share >= self.CONFIRMED_MATCH
+
+    def fill_unknown(self, img, occ):
+        """Spots copied into the background during a lighting settle while a visitor stood there (self.unknown):
+        once the visitor has stepped off one, give it the empty look from the last photo-confirmed background
+        if that was taken in the same light as now, so anything left there differs from it and alerts as
+        usual. Without such a copy, take the picture as it is then (an item put down right there during the
+        light change is then missed, as before)."""
+        free = self.unknown & (occ == 0)
+        if not free.any():
+            return
+        self.unknown &= ~free
+        self.persist[free] = 0
+        conf = self.confirmed.get(self.light_mode(img))
+        if conf is not None and conf.shape == self.ref.shape:
+            seen = (self.zone > 0) & ~self.unknown & (occ == 0) & ~free   # the rest of the zone: same light?
+            if seen.sum() > 0.2 * self.zone_px:
+                diff = cv2.absdiff(img, cv2.convertScaleAbs(conf))
+                if diff.ndim == 3:
+                    diff = diff.max(axis=2)
+                if np.median(diff[seen]) <= self.LIGHT_SHIFT:
+                    self.ref[free] = conf[free]
+                    return
+        if (free & (self.zone > 0)).any():
+            log.info("Where a visitor stood during the light change: no photo-confirmed look for this light, "
+                     "taking the picture as it is")
+        self.ref[free] = img[free]
+
+    def confirmed_picture(self, img, blobs):
+        """Side by side: the photo-confirmed background (left) and now (right), for checking a decision."""
+        conf = self.confirmed.get(self.light_mode(img))
+        if conf is None:
+            return None
+        sides = [cv2.convertScaleAbs(conf), img.copy()]
+        for side in sides:
+            for x, y, w, h in blobs:
+                cv2.rectangle(side, (x, y), (x + w, y + h), (0, 0, 255), 2)
+        for side, text in zip(sides, ("photo-confirmed", "now")):
+            cv2.putText(side, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        return np.hstack(sides)
 
     def reset_region(self, box, img):
         """A long-parked vehicle drove away: its empty spot is the new normal."""
@@ -517,6 +621,13 @@ class Watcher:
             self.ref = gray.astype(np.float32)
             return events
 
+        # People/vehicles hide what's behind them: don't judge those pixels
+        # (kept for 2 s after the AI last saw them, because it misses frames)
+        visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
+        self.recent_boxes = [(b, s) for b, s in self.recent_boxes if t - s <= 2.0]
+        self.recent_boxes += [(d.box, t) for d in visitors]
+        occ = self._occlusion()
+
         # The whole picture differs from the background: the camera switched colour <-> infrared, its
         # floodlight went on/off, or dusk. Lighting, not dumping: follow the picture while it settles.
         small = [cv2.resize(x, (48, 32), interpolation=cv2.INTER_AREA).astype(np.float32) for x in (gray, self.ref)]
@@ -542,24 +653,27 @@ class Watcher:
                 self.settle_until = t + self.SETTLE_S
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
+            self.unknown |= occ > 0                 # copied with a visitor in front: not the empty look
             return events
         if self.settle_start is not None and self.use_photo:
             # The picture just settled and the background is a video frame, which on weak Wi-Fi can be
             # partly broken without anything noticing (2026-12-09: 11 false alarms in one night, colourful
             # garbage in the background). A camera photo is always whole: check the background against it.
-            self.needs_photo, self.hold_until, self.photo_tries = True, t + self.PHOTO_WAIT_S, 0
+            self.needs_photo, self.hold_until, self.photo_tries, self.routine = True, t + self.PHOTO_WAIT_S, 0, False
         self.settle_start = None
 
-        visitors = [d for d in dets if d.cls in VISITOR_CLASSES]
+        self.fill_unknown(gray, occ)
         in_zone = [d for d in visitors if self.box_in_zone(d.box)]
         if in_zone:
             self.last_visitor_t = t
-
-        # People/vehicles hide what's behind them: don't judge those pixels
-        # (kept for 2 s after the AI last saw them, because it misses frames)
-        self.recent_boxes = [(b, s) for b, s in self.recent_boxes if t - s <= 2.0]
-        self.recent_boxes += [(d.box, t) for d in visitors]
-        occ = self._occlusion()
+        if visitors:
+            self.last_seen_t = t
+        if (self.use_photo and not self.needs_photo and t - self.last_seen_t > 60
+                and (self.next_confirm is None or t >= self.next_confirm)):
+            # Routine check (nobody around for a minute, so nothing just dropped can be taken into the
+            # background): no alerts held, no retries if it fails.
+            self.needs_photo, self.routine = True, True
+            self.next_confirm = t + self.CONFIRM_EVERY_S
 
         # Colour difference (largest of B, G, R) so a red chair on grey asphalt still stands out
         diff = cv2.absdiff(gray, cv2.convertScaleAbs(self.ref))
@@ -577,6 +691,7 @@ class Watcher:
             log.info("Large lighting change, refreshing background")
             self.ref = gray.astype(np.float32)
             self.persist[:] = 0
+            self.unknown |= occ > 0
             self.settle_until = t + self.SETTLE_S
             return events
 
@@ -594,6 +709,21 @@ class Watcher:
                 continue
             box = tuple(int(v) for v in stats[i, :4])
             score = self.same_ground(gray, lab == i)
+            if score < self.SAME_GROUND and self.matches_confirmed(gray, lab == i):
+                # The spot looks like the photo-confirmed background: the background was broken, not the
+                # picture now. Repair it there, no alert.
+                log.info(f"Background was broken video at {box}: the picture matches the photo-confirmed "
+                         "background, no alert")
+                fix = cv2.dilate((lab == i).astype(np.uint8) * 255, self.kernel, iterations=2) > 0
+                self.ref[fix] = gray[fix]
+                self.persist[fix] = 0
+                continue
+            if score < self.SAME_GROUND:
+                m = self.last_match
+                log.info("Photo-confirmed background check at %s: %s", box,
+                         "no copy for this light" if m is None else
+                         f"{m[0]:.0%} of the spot matches (needs {self.CONFIRMED_MATCH:.0%}), "
+                         f"{m[2]} copy from {m[1]:.0f} s ago")
             scores.append(score)
             if score >= self.SAME_GROUND:
                 # The ground's own texture is still there, only brighter/darker: a shadow came or went.
@@ -617,7 +747,8 @@ class Watcher:
                 labels = sorted({d.name for d in dets if d.cls in DUMP_CLASSES
                                  and any(_overlap(d.box, b) > 0.4 for b in blobs)})
                 events.append(Event("dumping", blobs, labels, recent,
-                                    self.why_picture(gray, blobs, [s for s in scores if s < self.SAME_GROUND])))
+                                    self.why_picture(gray, blobs, [s for s in scores if s < self.SAME_GROUND]),
+                                    self.confirmed_picture(gray, blobs)))
             for x, y, w, h in blobs:              # learn it as the new normal: no repeat alarms
                 self.ref[y:y + h, x:x + w] = gray[y:y + h, x:x + w]
                 self.persist[y:y + h, x:x + w] = 0
@@ -875,6 +1006,17 @@ class DumpsterCheck:
                 self.save_reference(frame, mode)
                 log.info("Learned what the dumpster looks like in %s light", mode)
             return self.status
+        res = self.assess(frame)
+        if res is None:
+            return self.status
+        self._apply(res, t)
+        return self.status
+
+    def assess(self, frame):
+        """Looks for the dumpster in one picture without changing anything. Returns None (no stored
+        look to compare with) or dict(status, score, offset, shift)."""
+        if self.light_mode(frame) not in self.refs:     # no stored look for this light: can't judge
+            return None
         gray, s, (x0, y0, x1, y1) = self._work(frame)
         H, W = gray.shape
         bw, bh = x1 - x0, y1 - y0
@@ -896,21 +1038,22 @@ class DumpsterCheck:
             if b > best:
                 best, (bx, by) = b, loc
         if best < -0.5:
-            return self.status
+            return None
         fx, fy = bx + sx0, by + sy0
-        shift = np.hypot(fx - x0, fy - y0) / max(bw, 1)
-        self.score = float(best)
+        shift = float(np.hypot(fx - x0, fy - y0) / max(bw, 1))
         if best < self.threshold:
-            self.status, self.found = "missing", None
+            return {"status": "missing", "score": float(best), "offset": None, "shift": shift}
+        return {"status": "in_place" if shift <= self.tolerance else "moved", "score": float(best),
+                "offset": ((fx - x0) / s, (fy - y0) / s), "shift": shift}
+
+    def _apply(self, res, t):
+        self.score, self.shift, self.status = res["score"], res["shift"], res["status"]
+        if res["offset"] is None:
+            self.found = None
         else:
-            # found = the outline moved by the same offset, in full-frame pixels
-            self.offset = ((fx - x0) / s, (fy - y0) / s)
-            self.found = True
+            self.offset, self.found = res["offset"], True
             key = (round(self.offset[0] / 20) * 20, round(self.offset[1] / 20) * 20)
             self.spots[key] = t                   # every spot it stood in, and when
-            self.status = "in_place" if shift <= self.tolerance else "moved"
-        self.shift = shift
-        return self.status
 
     def width_px(self, shape) -> float:
         p = self.home_poly(shape)
@@ -1308,6 +1451,48 @@ class CameraFootage:
                 log.info("Deleted camera footage %s (older than %s days)", d.name, self.keep_days)
 
 
+class VisitPictures:
+    """While a person is in view, keeps a zoomed zone picture every few seconds (last few minutes). With a
+    dumping alert, 4 of them spread over the visit go to the AI check, so it can say what the person did:
+    from one picture it can't tell a tenant from someone going through the trash; from 4 over the visit it
+    could (2026-12-12 offline study: the 12/11 07:54 scavenger vs a tenant with a box)."""
+    EVERY_S = 3.0     # one picture per this many seconds while a person is seen
+    KEEP_S = 180.0    # how far back
+    GAP_S = 30.0      # nobody for this long: a new visit
+    N = 4
+
+    def __init__(self):
+        self.pics = collections.deque()     # (t, clock time, jpeg)
+
+    def add(self, img, dets, t):
+        if not any(d.cls == 0 for d in dets) or (self.pics and t - self.pics[-1][0] < self.EVERY_S):
+            return
+        self.pics.append((t, dt.datetime.now(), cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1]))
+        while self.pics and t - self.pics[0][0] > self.KEEP_S:
+            self.pics.popleft()
+
+    def strip(self, t):
+        """The latest visit (ending at most KEEP_S before t) as N pictures side by side, oldest left, each with
+        its time; None if nobody was seen."""
+        visit = []
+        for p in reversed(self.pics):
+            if t - p[0] > self.KEEP_S or (visit and visit[-1][0] - p[0] > self.GAP_S):
+                break
+            visit.append(p)
+        if not visit:
+            return None
+        visit.reverse()
+        pick = [visit[i] for i in sorted({round(k * (len(visit) - 1) / max(1, self.N - 1)) for k in range(self.N)})]
+        tiles = []
+        for _, clock, jpg in pick:
+            img = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+            label = clock.strftime("%H:%M:%S")
+            cv2.putText(img, label, (6, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4)
+            cv2.putText(img, label, (6, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+            tiles.append(img)
+        return np.hstack(tiles)
+
+
 def phone_clip(frames, path: Path, fps: float, max_width: int = 1280, crf: int = 30) -> Path | None:
     """Small MP4 for the phone from [(t, jpeg), ...] (the seconds before an alarm, which show
     the drop). About 1-2 MB, so ntfy.sh accepts it. Returns None if it could not be made."""
@@ -1550,10 +1735,42 @@ def heartbeat(health: dict, src):
 
 
 # ---------------------------------------------------------------- main loop
+def watch_camera_address(src, source, cfg_path: Path):
+    """When the camera stays unreachable, look for it at a new address (camera_find.py); if found,
+    put the new address in config.yaml and restart DumpWatch with it."""
+    from camera_find import CameraFinder, host_of, move_in_config
+    host = host_of(source)
+    if src.is_file or not host:
+        return
+    finder = CameraFinder(BASE / "camera_cert.sha256")
+    src.on_connected = lambda: finder.remember(host)
+
+    def lost():
+        if not finder.known():
+            log.warning("Camera unreachable; cannot look for it elsewhere (its certificate was never seen)")
+            return
+        log.info("Camera unreachable at %s: looking for it on the network", host)
+        new = finder.find(host)
+        if not new:
+            log.info("Camera not found on the network; still retrying %s", host)
+            return
+        if new == host:
+            log.info("Camera still at %s (its web side answers); still retrying", host)
+            return
+        n = move_in_config(cfg_path, host, new)
+        log.warning("Camera found at a new address %s (was %s): %d place(s) changed in %s "
+                    "(old copy kept); restarting DumpWatch", new, host, n, cfg_path.name)
+        logging.shutdown()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    src.on_lost = lost
+
+
 def run(args, cfg):
     cam, d = cfg["camera"], cfg["detection"]
     fps = float(cam.get("process_fps", 5))
     src = Source(args.source or cam["source"], fps)
+    if not args.source:
+        watch_camera_address(src, cam["source"], Path(args.config))
     events_dir = BASE / cfg.get("recording", {}).get("folder", "events")
     events_dir.mkdir(parents=True, exist_ok=True)
     alarms_on = (not src.is_file) or args.alarms
@@ -1581,6 +1798,7 @@ def run(args, cfg):
         except Exception as e:
             log.warning("AI check off: %s", e)
 
+    visits = VisitPictures()
     frame, t = None, None
     while frame is None:
         frame, t = src.read()
@@ -1667,6 +1885,7 @@ def run(args, cfg):
             small = view.crop(frame)
             blurred = cv2.GaussianBlur(small, (5, 5), 0)
             dets, departed = fixtures.filter(detector(small), t)
+            visits.add(small, dets, t)
             for box in departed:
                 watcher.reset_region(box, blurred)
             events = watcher.update(blurred, dets, t)
@@ -1688,9 +1907,11 @@ def run(args, cfg):
                         watcher.photo_failed()
                 elif repair["watcher"] is watcher:
                     share = watcher.repair_with_photo(cv2.GaussianBlur(view.crop(repair["photo"]), (5, 5), 0))
-                    if share < 0:
+                    if share < 0 and watcher.photo_tries:
                         log.info("Background check: the light changed again, photo not used (try %d of %d)",
                                  watcher.photo_tries, watcher.PHOTO_TRIES)
+                    elif share < 0:
+                        log.info("Background check: photo too different from the background, not used")
                     elif share > 0.001:
                         log.info("Background check: %.1f%% of the background was broken video, "
                                  "replaced from the camera photo", share * 100)
@@ -1702,10 +1923,31 @@ def run(args, cfg):
                 quiet = t - last_any_visitor > dumpster_alerts.quiet_s
                 status = dumpster.update(frame, t, quiet)
                 change = dumpster_alerts.update(status, t, last_any_visitor)
+                shown = frame
+                if change == "misplaced" and photo_check:
+                    # Check the camera photo (always whole) first: broken video accepted as the normal picture
+                    # hides the dumpster too (2026-12-09 23:39: mostly white frame -> "out of place").
+                    try:
+                        photo = photo_check.grab(frame.shape)
+                        res = dumpster.assess(photo)
+                    except Exception as e:
+                        photo, res = None, None
+                        log.info("Dumpster photo check: no camera photo (%s), alerting anyway", e.__class__.__name__)
+                    if res is not None and res["status"] == "in_place":
+                        log.warning("No alert: the dumpster is in place in the camera photo (score %.2f); "
+                                    "the video was wrong", res["score"])
+                        dumpster_alerts.reset()
+                        dumpster.reset()
+                        change = None
+                    elif res is not None:
+                        dumpster._apply(res, t)       # the photo's finding (and picture) for the alert
+                        status, shown = res["status"], photo
+                        log.info("Dumpster photo check: %s in the camera photo too (score %.2f)",
+                                 res["status"], res["score"])
                 if change and alarms:
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                     dsnap = events_dir / f"{stamp}_dumpster_{change}.jpg"
-                    cv2.imwrite(str(dsnap), dumpster.draw(frame.copy()), [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    cv2.imwrite(str(dsnap), dumpster.draw(shown.copy()), [cv2.IMWRITE_JPEG_QUALITY, 90])
                     if change == "misplaced":
                         log.warning("DUMPSTER OUT OF PLACE: %s", dumpster.describe())
                         moved = status == "moved"
@@ -1799,6 +2041,13 @@ def run(args, cfg):
                     snap = None
                 if ev.why is not None:
                     cv2.imwrite(str(events_dir / f"{name}_why.jpg"), ev.why, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                visit = visits.strip(t) if ev.kind == "dumping" else None
+                if visit is not None:               # what the person did, for the AI check
+                    cv2.imwrite(str(events_dir / f"{name}_visit.jpg"), visit, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ev.confirmed is not None:        # for checking the photo-confirmed background decision
+                    (events_dir / "debug").mkdir(exist_ok=True)
+                    cv2.imwrite(str(events_dir / "debug" / f"{name}_confirmed.jpg"), ev.confirmed,
+                                [cv2.IMWRITE_JPEG_QUALITY, 85])
                 before = recorder.recent() if ev.kind == "dumping" else []
                 clip = recorder.start(name, t, frame.shape)
                 items = ", ".join(ev.labels) or "unknown object"
