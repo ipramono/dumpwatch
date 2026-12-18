@@ -1,6 +1,6 @@
 """DumpWatch dashboard: one simple page for everyone who looks after the dumpster.
 
-Status and a live photo, the latest events (photo, clip, "Item left behind" / "Nothing there"),
+Status and a live photo, the latest events (photo, clip, "Problem" / "No problem"),
 Sound siren, Pause / Resume, and "Fix the zone" / "Fix the dumpster" by tapping corners on a
 fresh photo. Every change is logged (who, when) and backed up.
 
@@ -418,8 +418,7 @@ def api_events():
     out = dict(events=evs[:20], more=len(evs) > 20)
     if off == 0:                      # AI check vs people's Real/False answers, over every alert on the page's list
         both = [e for e in list_events(limit=10000) if e["kind"] == "dumping" and e["ai"] and e["label"]]
-        out["ai_score"] = {"marked": len(both), "agree": sum(
-            1 for e in both if (e["ai"]["verdict"], e["label"]["label"]) in (("dumping", "real"), ("not_dumping", "false")))}
+        out["ai_score"] = {"marked": len(both), "agree": sum(1 for e in both if ai_agrees(e["ai"], e["label"]["label"]))}
     return jsonify(out)
 
 
@@ -454,12 +453,26 @@ def thumb(name):
     return send_file(t, max_age=3600)
 
 
+def ai_flags(ai: dict) -> bool:
+    """The AI commentary calls it a problem: something left behind, or a person going through the trash,
+    dumping or damaging property."""
+    return ai.get("verdict") == "dumping" or ai.get("person") in ("going_through_trash", "dumping", "vandalism")
+
+
+def ai_agrees(ai: dict, label: str) -> bool:
+    """The AI commentary says the same as the person's answer: "real" = Problem (anything worth acting on:
+    item left behind, going through the trash, vandalism, ...), "false" = No problem. Unsure never agrees."""
+    if label == "real":
+        return ai_flags(ai)
+    return label == "false" and ai.get("verdict") == "not_dumping" and not ai_flags(ai) and ai.get("person") != "unsure"
+
+
 @app.route("/api/label", methods=["POST"])
 @api
 def api_label():
     d = request.get_json(force=True)
     name, label = d.get("name", ""), d.get("label")
-    if not MEDIA_NAME.match(name) or label not in ("real", "false", None):
+    if not MEDIA_NAME.match(name) or label not in ("real", "false", None):     # Problem / No problem
         raise ValueError("bad request")
     with _labels_lock:
         labels = load_labels()

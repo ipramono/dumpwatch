@@ -31,7 +31,7 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
   (status + live photo, events (card shows the why picture, normal look | at the alert, with a "Play video" link; snapshot when no why picture)
-  with "Item left behind"/"Nothing there" answers (stored as real/false), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
+  with "Problem"/"No problem" answers (stored as real/false; was "Item left behind"/"Nothing there" until 12/18: a person going through the trash is a problem with nothing left behind), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
   one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
   when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
   adjust either, draw by hand, or keep; one Save for both; model unloaded after 10 min idle; "Get alerts on your phone" card (ntfy:
@@ -60,6 +60,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    background. A parked vehicle's box growing >10% (door/trunk open) hides only the added part
    (2026-12-05 false alarm: tenant's pickup beside the dumpster opened its door into the zone, plus
    their dog); not for fixtures touching the dumpster outline, so items dumped against it still alert.
+   Detections are remembered 60 s after they vanish (Fixtures.FORGET_S; was 5 s), so something seen on and off in
+   one place becomes scenery after 30 s (2026-12-17: the blue bins read as "truck" every few seconds counted as a
+   visitor for 3 h, blocking the "dumpster out of place" alert and the routine photo check). tests/check_fixtures_flicker.py.
 4. Colour difference against a learned background, kept per pixel. A new region that stays still
    for persist_seconds and is at least min_object_size of the zone area means dumping.
    persist_seconds=5 (was 8; the owner mainly wants furniture/mattresses caught, quickly).
@@ -92,16 +95,16 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 9. AI second opinion (ai_check.py, config ai_check, watch-only since 2026-12-08): after each dumping alert, Claude
    (Sonnet 5.5 chosen by the owner, ~$0.015 per alert; Opus 5.5 ~$0.03) judges the why picture: dumping / not_dumping / unsure plus the cause
    (broken video, lighting, visitor, dumpster moved), plus what any person did (person: normal_use / service /
-   going_through_trash / dumping / unsure, a short person_note, and dumpster_full). For that, VisitPictures keeps a zone picture
+   going_through_trash / vandalism / dumping / unsure, a short person_note, and dumpster_full). For that, VisitPictures keeps a zone picture
    every 3 s while a person is seen (last 3 min); with each dumping alert 4 of them spread over the latest visit are
    saved as events/<name>_visit.jpg and sent as a second image (one picture can't tell a tenant from a scavenger;
    4 over the visit could, 12/12 study). Dashboard card: one "AI commentary" (index.js aiCommentary): what the person did, then the outcome
-   (dumpster full, bags beside it / illegal dumping / garbage pickup or building staff / suspicious: going through
+   (dumpster full, bags beside it / illegal dumping / vandalism / garbage pickup or building staff / suspicious: going through
    the trash / normal use / likely a false alarm: <cause>); outcomes that need a look in bold red, softer ones
    (dumpster full, not sure) in bold amber. Never blocks or delays an alert; the verdict is saved as
    events/<name>_ai.json, in events/ai_check.csv, and shown on the dashboard's event card, with one line above the
    events: "AI check agreed with your answer on X of Y marked alerts" (unsure counts as not agreeing). Purpose: compare with
-   the Real/False labels before trusting it (the owner wants an automatic siren if it proves reliable). The API key
+   the people's answers (app.ai_agrees) before trusting it (the owner wants an automatic siren if it proves reliable). The API key
    is put in config.yaml by the owner. Audit past alerts on the PC: .venv/bin/python ai_check.py <event folders>
    (skips already-judged ones).
 8. Photo check before every dumping alert (PhotoCheck): the camera's still photo (HTTPS API Snap, one
@@ -194,3 +197,4 @@ python tests/check_shadow.py   # shadows coming/going are not dumping; plain, te
 python tests/check_glitch_burst.py   # broken-video bursts are never learned as the background
 python tests/check_camera_find.py   # camera found at a new IP by its certificate, config updated, restart
 python tests/check_visitor_light.py   # a visitor there while the floodlight switches is never learned; items they leave still alert
+python tests/check_fixtures_flicker.py   # things the AI sees on and off in one place become scenery; cars driving through stay visitors

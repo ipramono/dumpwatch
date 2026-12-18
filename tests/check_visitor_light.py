@@ -108,6 +108,25 @@ after = [(lit, A, False, 8), (lit, B, False, 10), (lit, None, False, 10), (lit, 
 hits = run([(dark, None, False, 30)] + after)
 check(bool(hits), f"bag left after the light settled: alert as before ({hits})")
 
+# 2026-12-17: at night there was rarely a photo-confirmed floodlight look (16-32 h old copies): the floodlight comes
+# on mostly when someone is there. Now a photo is taken once a visitor has gone and nothing new waits to alert,
+# so the next visitor's light change has a fresh look to compare with.
+first_visit = [(dark, None, False, 30), (lit, A, False, 8), (lit, None, False, 30), (dark, None, False, 30)]
+saved = Watcher.AFTER_VISIT_S
+Watcher.AFTER_VISIT_S = 1e9                       # (as before: no photo after a visit)
+hits = run(first_visit + dumper)
+check(hits == [] or not any(x < 145 and x + w > 85 and y < 255 and y + h > 215 for x, y, w, h in boxes),
+      f"(before: no floodlight look yet, the bag put down during the 2nd visitor's switch is missed: {hits})")
+Watcher.AFTER_VISIT_S = saved
+hits = run(first_visit + dumper)
+on_bag = any(x < 145 and x + w > 85 and y < 255 and y + h > 215 for x, y, w, h in boxes)
+check(bool(hits) and on_bag, f"photo after the 1st visit gives a floodlight look: 2nd visitor's bag alerts ({hits})")
+hits = run(first_visit + tenant)
+check(hits == [], f"... and a 2nd visitor who leaves nothing: no alert ({hits})")
+left = [(lit, A, False, 8), (lit, B, False, 6), (lit, None, True, 40)]   # bag appears as they leave
+hits = run(flood_before + left)
+check(bool(hits), f"bag left as the visitor goes: alerts before any after-visit photo could learn it ({hits})")
+
 print()
 print("ALL CHECKS PASSED" if not failures else f"{len(failures)} FAILED")
 sys.exit(1 if failures else 0)
