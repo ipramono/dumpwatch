@@ -406,6 +406,9 @@ class Watcher:
     PHOTO_TRIES = 3    # ... then try a fresh photo, this many in all (2026-12-09: 47 photos not used in a day)
     CONFIRM_EVERY_S = 900   # also check the background against a photo this often (and right at start), so a
                             # fresh confirmed copy exists for the light of the moment, not only after a settle
+    AFTER_VISIT_S = 15      # a visitor gone this long and nothing new waiting to alert: photo for a fresh empty
+                            # look (2026-12-17: the looks were 16-32 h old at night, as the floodlight comes on
+                            # mostly when someone is there; half the light-change safety nets had none to use)
     CONFIRMED_MATCH = 0.85  # the spot looks like the photo-confirmed background in this share of it: nothing new
                             # is there, the background was broken (2026-12-09 evening: 7 of 7 alerts)
 
@@ -417,6 +420,10 @@ class Watcher:
         self.light_frac = d.get("lighting_change", 0.5)
         self.require_visitor = d.get("require_visitor", False)
         self.warn_after = d.get("warn_after_seconds", 0)
+        # (being tested offline, off by default) while a moving vehicle is in view, spots that only got brighter
+        # (its headlights/tail lights on wet ground) don't count up to an alert; they are judged once it has gone
+        self.light_hold = d.get("vehicle_light_hold", False)
+        self.last_moving_vehicle_t = -1e9
         pts = np.asarray(zone_pts, np.int32)
         self.zone = np.zeros((self.h, self.w), np.uint8)
         cv2.fillPoly(self.zone, [pts], 255)
@@ -435,6 +442,7 @@ class Watcher:
         self.last_match = None     # last confirmed-background comparison, for the log
         self.next_confirm = None   # time of the next routine photo check
         self.routine = False       # the photo being fetched is a routine check
+        self.visit_pending = False # a visitor came since the last after-visit photo
         self.last_seen_t = -1e9    # last time any person/vehicle was seen
         # Background pixels copied during a lighting settle while a visitor covered them: not known yet.
         # 2026-12-11 21:38: the floodlight came on as a tenant walked up, the settle copied the tenant into the
@@ -489,8 +497,13 @@ class Watcher:
         self.ref[bad] = pic[bad]
         self.persist[bad] = 0
         if not self.unknown.any():                 # a copy with a visitor in it would hide what they leave
-            self.confirmed[self.light_mode(pic)] = self.ref.copy()
-            self.confirmed_t[self.light_mode(pic)] = self.last_t
+            mode = self.light_mode(pic)
+            old = self.confirmed_t.get(mode)
+            if old is None or (self.last_t or 0) - old > 600:
+                log.info("Empty look for %s light refreshed from the camera photo (%s)", mode,
+                         "none before" if old is None else f"previous one {((self.last_t or 0) - old) / 3600:.1f} h old")
+            self.confirmed[mode] = self.ref.copy()
+            self.confirmed_t[mode] = self.last_t
         self.routine = False
         if not self.needs_photo:                   # (a newer settle still waits for its own photo)
             self.hold_until = -1e9
@@ -668,12 +681,21 @@ class Watcher:
             self.last_visitor_t = t
         if visitors:
             self.last_seen_t = t
+            self.visit_pending = True
+        if any(d.cls in VEHICLE_CLASSES for d in visitors):
+            self.last_moving_vehicle_t = t
         if (self.use_photo and not self.needs_photo and t - self.last_seen_t > 60
                 and (self.next_confirm is None or t >= self.next_confirm)):
             # Routine check (nobody around for a minute, so nothing just dropped can be taken into the
             # background): no alerts held, no retries if it fails.
             self.needs_photo, self.routine = True, True
             self.next_confirm = t + self.CONFIRM_EVERY_S
+        elif (self.use_photo and self.visit_pending and not self.needs_photo and t >= self.hold_until
+              and t - self.last_seen_t >= self.AFTER_VISIT_S and not self.unknown.any()
+              and np.count_nonzero((self.persist > 0) & (self.zone > 0)) < self.min_area):
+            # The visitor has gone and nothing new is waiting to alert (an item left would be changing
+            # pixels until it alerts and is learned): photo for a fresh empty look in the light of now.
+            self.needs_photo, self.routine, self.visit_pending = True, True, False
 
         # Colour difference (largest of B, G, R) so a red chair on grey asphalt still stands out
         diff = cv2.absdiff(gray, cv2.convertScaleAbs(self.ref))
@@ -696,7 +718,12 @@ class Watcher:
             return events
 
         ch, oc = visible > 0, occ > 0
-        self.persist[ch] += dt_
+        if self.light_hold and t - self.last_moving_vehicle_t < 5:
+            up = cv2.subtract(gray, cv2.convertScaleAbs(self.ref))       # only where it got brighter
+            brighter = (up.max(axis=2) if up.ndim == 3 else up) > self.thr
+            self.persist[ch & ~brighter] += dt_                           # brighter spots wait, keep their count
+        else:
+            self.persist[ch] += dt_
         self.persist[~ch & ~oc] = 0                # flicker resets; hidden pixels keep their count
 
         if t < self.hold_until:                    # waiting for the photo that checks the background
@@ -787,6 +814,11 @@ class Fixtures:
     widen their box too, and must still alert."""
 
     GROW = 0.1          # box wider/taller than its parked shape by this share = door/trunk open
+    FORGET_S = 60       # a detection not seen for this long is forgotten. Was 5 s for non-scenery: then something
+                        # the AI sees only now and then (2026-12-17: the blue bins read as "truck" for a second every
+                        # few seconds) came back as new every time and counted as a visitor for hours, so the
+                        # "dumpster out of place" alert (needs 2 min with nobody around) never went out and the
+                        # routine photo check never ran. Kept longer, it becomes scenery after fixture_seconds.
 
     def __init__(self, d: dict, protect=None):
         """protect: uint8 mask (working image) of the dumpster; fixtures touching it never 'grow'."""
@@ -872,8 +904,8 @@ class Fixtures:
             gone = t - tr["last"] > 5
             if gone and tr["fixture_since"] is not None and t - tr["first"] >= self.parked:
                 left.append(tr["box"])
-            if not gone or (tr["fixture_since"] is not None and t - tr["last"] < 60):
-                keep.append(tr)      # fixtures survive short AI misses
+            if not gone or t - tr["last"] < self.FORGET_S:
+                keep.append(tr)      # survive AI misses, so a thing seen on and off is the same thing
         self.tracks = keep
         return active, left
 

@@ -135,6 +135,7 @@ function aiCommentary(ai) {
   else if (ai.person === "service") outcome = "Garbage pickup or building staff.";
   else if (ai.person === "going_through_trash")
     [outcome, level] = ["Suspicious: looks like someone going through the trash.", "bad"];
+  else if (ai.person === "vandalism") [outcome, level] = ["Vandalism: looks like someone damaging property.", "bad"];
   else if (ai.person === "dumping") [outcome, level] = ["May be illegal dumping: please check the photo.", "bad"];
   else if (ai.verdict === "unsure" || ai.person === "unsure")
     [outcome, level] = ["Not sure what happened: please check the photo.", "warn"];
@@ -169,8 +170,8 @@ function eventCard(e) {
         <a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
         ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
       ${dumping ? `<div class="verdict">
-        <button class="btn real" data-l="real">Item left behind</button>
-        <button class="btn false" data-l="false">Nothing there</button></div>
+        <button class="btn real" data-l="real">Problem</button>
+        <button class="btn false" data-l="false">No problem</button></div>
         <div class="labelled"></div>` : ""}
     </div>`;
   const play = el.querySelector(".play");

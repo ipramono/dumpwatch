@@ -55,9 +55,10 @@ The SECOND image shows the person (or people) seen around the dumpster in the mi
 - service: garbage pickup (a garbage truck emptying the dumpster or bins, its crew) or building staff (e.g. a worker \
 moving the bins, cleaning up).
 - going_through_trash: taking things OUT of the dumpster or bins, digging or rummaging inside, climbing onto the dumpster, propping lids open, loading a cart or bag with things from the bins.
+- vandalism: damaging the dumpster, bins, fence or cars, graffiti, tipping things over, setting a fire.
 - dumping: leaving an item outside the dumpster (on the ground, against the dumpster or bins).
 - unsure: cannot tell from these pictures.
-Be strict: going_through_trash or dumping only if the pictures show it. In person_note, say in one plain sentence who did what, e.g. "A person put flattened boxes into the blue bins \
+Be strict: going_through_trash, vandalism or dumping only if the pictures show it. In person_note, say in one plain sentence who did what, e.g. "A person put flattened boxes into the blue bins \
 and left"."""
 
 NO_VISIT = """
@@ -72,8 +73,8 @@ SCHEMA = {
                                              "person_animal_or_vehicle", "dumpster_or_bins_moved", "other"]},
         "item": {"type": "string", "description": "what was left, e.g. 'mattress', or '' if nothing"},
         "reason": {"type": "string", "description": "one short sentence"},
-        "person": {"type": "string", "enum": ["none", "normal_use", "service", "going_through_trash", "dumping",
-                                              "unsure"]},
+        "person": {"type": "string", "enum": ["none", "normal_use", "service", "going_through_trash", "vandalism",
+                                              "dumping", "unsure"]},
         "person_note": {"type": "string", "description": "what the person did, a few plain words, or ''"},
         "dumpster_full": {"type": "boolean"},
     },
@@ -194,8 +195,8 @@ def audit(folders):
             rows.append((name, label, out))
             print(f"{name}  label={label:5}  AI={out['verdict']:11} {out['cause']:24} {out['item'][:20]:20} {out['reason']}",
                   flush=True)
-    agree = sum(1 for _, l, o in rows if (l == "false" and o["verdict"] == "not_dumping")
-                or (l == "real" and o["verdict"] == "dumping"))
+    from dashboard.app import ai_agrees
+    agree = sum(1 for _, l, o in rows if ai_agrees(o, l))
     labelled = sum(1 for _, l, _ in rows if l in ("false", "real"))
     tin = sum(o.get("input_tokens", 0) for _, _, o in rows)
     tout = sum(o.get("output_tokens", 0) for _, _, o in rows)
