@@ -167,8 +167,7 @@ function eventCard(e) {
       <div class="when">${esc(e.when)}</div>
       ${e.ai ? `<div class="ai">AI commentary: ${aiCommentaryHtml(e.ai)}</div>` : ""}
       <div class="links">${e.clip ? `<a href="#" class="play">▶ Play video</a>` : ""}
-        <a href="/media/${esc(e.name)}" target="_blank">Full photo</a>
-        ${e.full_clip ? `<a href="/media/${esc(e.full_clip)}?download=1">Download video</a>` : ""}</div>
+        <a href="/media/${esc(e.name)}" target="_blank">Full photo</a></div>
       ${dumping ? `<div class="verdict">
         <button class="btn real" data-l="real">Problem</button>
         <button class="btn false" data-l="false">No problem</button></div>

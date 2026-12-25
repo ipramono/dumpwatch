@@ -1193,7 +1193,10 @@ class Recorder:
     Clips are shrunk to max_width and encoded as H.264 by a bundled ffmpeg
     (imageio-ffmpeg): about 10 MB a minute at 2560 wide. OpenCV's own writer is only a
     fallback: on the Mac it cannot do H.264 above 4096 wide and fell back to MPEG-4,
-    which made 200+ MB clips and damaged frames. Every saved clip is read back and checked."""
+    which made 200+ MB clips and damaged frames. Every saved clip is read back and checked.
+    The clip is written to a hidden .<name>.mp4 and only appears under its own name when complete
+    (the dashboard plays it), with its timing set to the real time it covers: the PC slows down
+    while handling an alert, so frames written at the 'before' rate played ~13% fast (2026-12-24)."""
 
     def __init__(self, rec: dict, fps: float, folder: Path, on_problem=None):
         self.fps = fps                  # the rate asked for; the PC may manage less
@@ -1210,8 +1213,10 @@ class Recorder:
         self.size = None            # (w, h) of saved clips, set from the first frame
         self.writer = None          # ("ffmpeg", Popen) or ("cv2", VideoWriter)
         self.stop_t = 0.0
-        self.path = None
+        self.path = None            # the finished clip's name
+        self.tmp = None             # where it is written until complete
         self.n_written = 0
+        self.t_first = self.t_last = None   # camera times of the first and last written frame
         self.cleanup()
         # Shrinking + JPEG (or clip writing) takes ~0.1 s a frame on the PC: done on a thread
         # of its own so the watch loop does not wait for it. Small queue: if the thread falls
@@ -1257,6 +1262,7 @@ class Recorder:
         small = self._shrink(frame)
         if self.writer is not None:
             self._write(small)
+            self.t_last = t
             if t >= self.stop_t:
                 self._finish()
         else:
@@ -1317,16 +1323,19 @@ class Recorder:
         if self.writer is not None:
             return self.path
         self.path = self.folder / f"{name}.mp4"
+        self.tmp = self.folder / f".{name}.mp4"
         if self.size is None:
             self._shrink(np.zeros(shape, np.uint8))
         self.clip_fps = self.measured_fps(list(self.pre), self.fps)
         try:
-            self.writer = self._open(self.path)
+            self.writer = self._open(self.tmp)
         except Exception as e:
             log.error("Cannot record clip: %s", e)
             self.on_problem(f"Video clip could not be started: {e}")
             return self.path
         self.n_written = 0
+        self.t_first = self.pre[0][0] if self.pre else t
+        self.t_last = self.pre[-1][0] if self.pre else t
         for _, buf in self.pre:
             self._write(cv2.imdecode(buf, cv2.IMREAD_COLOR))
         self.pre.clear()
@@ -1343,11 +1352,34 @@ class Recorder:
                 log.error("ffmpeg did not finish: %s", e)
         else:
             w.release()
-        path, expected = self.path, self.n_written
-        threading.Thread(target=self._verify, args=(path, expected, self.clip_fps), daemon=True).start()
+        n, span = self.n_written, (self.t_last or 0) - (self.t_first or 0)
+        real_fps = (n - 1) / span if n >= 2 and span > 0 else self.clip_fps
+        threading.Thread(target=self._verify, args=(self.tmp, self.path, n, self.clip_fps, real_fps),
+                         daemon=True).start()
 
-    def _verify(self, path: Path, expected: int, fps: float):
-        """Read the clip back: is it there, playable, complete, and not huge?"""
+    @staticmethod
+    def _publish(tmp: Path, path: Path, fps: float, real_fps: float) -> float:
+        """Move the finished clip to its own name; if frames really came slower or faster than
+        the rate it was written at, rewrite its timing (no re-encoding) so it plays at real speed.
+        Returns the clip's frame rate."""
+        if tmp.exists() and abs(real_fps / fps - 1) > 0.03:
+            try:
+                import subprocess
+                import imageio_ffmpeg
+                subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                                "-itsscale", f"{fps / real_fps:.5f}", "-i", str(tmp), "-c", "copy",
+                                "-movflags", "+faststart", str(path)], check=True, timeout=120)
+                tmp.unlink()
+                return real_fps
+            except Exception as e:
+                log.warning("Could not set the real speed of clip %s: %s", path.name, e)
+        if tmp.exists():
+            tmp.replace(path)
+        return fps
+
+    def _verify(self, tmp: Path, path: Path, expected: int, fps: float, real_fps: float):
+        """Publish the clip, then read it back: is it there, playable, complete, and not huge?"""
+        fps = self._publish(tmp, path, fps, real_fps)
         mb = path.stat().st_size / 1e6 if path.exists() else 0
         cap = cv2.VideoCapture(str(path))
         frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0

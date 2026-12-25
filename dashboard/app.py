@@ -324,9 +324,10 @@ def list_events(limit=20, offset=0):
         stem = n[:-4]
         kind = stem.split("_", 1)[1]
         t = dt.datetime.strptime(stem[:15], "%Y%m%d-%H%M%S")
-        clip = f"{stem}_phone.mp4" if (d / f"{stem}_phone.mp4").exists() else (
-            f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None)
-        full = f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else None
+        # The full clip (15 s before + 45 s after the alert: how it turned out) once it is finished
+        # (~45 s after the alert); until then the quick phone clip of the seconds before it.
+        clip = f"{stem}.mp4" if (d / f"{stem}.mp4").exists() else (
+            f"{stem}_phone.mp4" if (d / f"{stem}_phone.mp4").exists() else None)
         items = (rows.get(n, {}).get("items") or "").replace("unknown object", "").strip(", ")
         ai = None                                       # AI second opinion (ai_check.py), watch-only
         if (d / f"{stem}_ai.json").exists():
@@ -338,7 +339,7 @@ def list_events(limit=20, offset=0):
                 pass
         out.append({"name": n, "kind": kind, "title": KIND_TEXT.get(kind, kind.replace("_", " ")),
                     "items": items, "when": t.strftime("%a %-d %b, %-I:%M %p"), "iso": t.isoformat(),
-                    "clip": clip, "full_clip": full, "label": labels.get(n), "ai": ai,
+                    "clip": clip, "label": labels.get(n), "ai": ai,
                     "why": f"{stem}_why.jpg" if (d / f"{stem}_why.jpg").exists() else None})
     return out
 
