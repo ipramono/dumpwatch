@@ -30,7 +30,8 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
 - ai_check.py: AI second opinion on dumping alerts (watch-only) and the audit of past alerts
 - alarms.py: ntfy push, siren/text-to-speech, floodlight (Kasa plug or webhook)
 - dashboard/ (app.py, setup_web.py, templates/, static/): web page for owner, co-owner and property managers
-  (status + live photo, events (card shows the why picture, normal look | at the alert, with a "Play video" link; snapshot when no why picture)
+  (status + live photo, events (card shows the why picture, normal look | at the alert, with a "Play video" link: the full clip, 15 s before + 45 s after the alert, so you see how it turned out; the
+  quick phone clip of the seconds before until the full one is finished, ~45 s after the alert; since 12/24; snapshot when no why picture)
   with "Problem"/"No problem" answers (stored as real/false; was "Item left behind"/"Nothing there" until 12/18: a person going through the trash is a problem with nothing left behind), Sound siren, Pause/Resume, photo auto-refresh every 3 s (not video; stops after 5 min),
   one "Fix the dumpster & zone" page: tap the dumpster once, SAM (on the PC; ~15-20 s to study the photo, started
   when the page opens, with a progress bar; then <1 s per tap) outlines it and proposes the zone; tabs to
@@ -68,7 +69,9 @@ a floodlight, and saves a snapshot plus a video clip as evidence.
    persist_seconds=5 (was 8; the owner mainly wants furniture/mattresses caught, quickly).
 6. Phone: the alert (snapshot) goes out at once; a few seconds later a quick clip of the seconds
    before it (the drop), from the Recorder's time-based 'before' buffer. Clips are written at the
-   measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed.
+   measured frame rate (the PC does ~3 fps, not process_fps=8), so they play at real speed; the full clip's
+   timing is set at the end to the real time it covers (the PC slows during an alert: it played ~13% fast
+   until 12/24), and it is written as a hidden .<name>.mp4 until complete.
    No reliable Reolink app deep link exists; push.live_view_url is optional. push.dashboard_url: tapping any
    notification opens the dashboard (ntfy Click header; since 2026-12-08).
    Camera footage (CameraFootage): after a dumping or dumpster-out-of-place alert, the camera's own

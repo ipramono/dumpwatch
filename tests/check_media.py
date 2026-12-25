@@ -100,6 +100,29 @@ with tempfile.TemporaryDirectory() as tmp:
     cap.release()
     check(abs(dur - real_s) / real_s < 0.15, f"slow-PC clip plays at real speed ({dur:.1f} s for {real_s:.1f} s)")
 
+    # The PC slows down while it handles an alert (photo check, AI check): 'before' frames came
+    # 2.3 a second, the ones after only 2.0. The whole clip must still play at real speed
+    # (2026-12-24: it played ~13% fast), and it only appears under its name once complete.
+    rec3 = dumpwatch.Recorder({"pre_seconds": 6, "post_seconds": 10}, FPS, folder)
+    t = 1_797_000_000.0
+    for i in range(int(8 * 2.3)):
+        rec3.add(fake_frame(i, base), t); t += 1 / 2.3
+    t_first = rec3.recent()[0][0]
+    clip3 = rec3.start("slowdown_dumping", t, (H, W, 3))
+    rec3.add(fake_frame(0, base), t); t += 1 / 2.0
+    rec3._drain()
+    check(not clip3.exists(), "clip not under its own name while still being written")
+    while rec3.recording:
+        rec3.add(fake_frame(0, base), t); t_last = t; t += 1 / 2.0
+    time.sleep(1.5)
+    cap = cv2.VideoCapture(str(clip3))
+    n3 = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    dur3 = n3 / cap.get(cv2.CAP_PROP_FPS) if n3 else 0
+    cap.release()
+    real3 = (t_last - t_first) * n3 / max(1, n3 - 1)
+    check(clip3.exists() and not (folder / ".slowdown_dumping.mp4").exists(), "finished clip published, temp file gone")
+    check(abs(dur3 - real3) / real3 < 0.05, f"clip with a slowdown plays at real speed ({dur3:.1f} s for {real3:.1f} s)")
+
     # Quick phone clip from the "before" frames
     fps2 = dumpwatch.Recorder.measured_fps(before, FPS)
     t0 = time.time()
