@@ -174,10 +174,17 @@ function eventCard(e) {
         <div class="labelled"></div>` : ""}
     </div>`;
   const play = el.querySelector(".play");
-  if (play) play.addEventListener("click", ev => {
+  if (play) play.addEventListener("click", async ev => {
     ev.preventDefault();
+    // The page may have been opened (e.g. from the phone alert) before the full clip was finished,
+    // ~45 s after the alert: look for it now, else play the quick clip of the seconds before.
+    let clip = e.clip;
+    if (clip.endsWith("_phone.mp4")) {
+      const full = clip.replace("_phone.mp4", ".mp4");
+      try { if ((await fetch(`/media/${full}`, { method: "HEAD" })).ok) clip = full; } catch (_) {}
+    }
     el.querySelector(".media").innerHTML =
-      `<video controls playsinline autoplay src="/media/${esc(e.clip)}"></video>`;
+      `<video controls playsinline autoplay src="/media/${esc(clip)}"></video>`;
     const cap = el.querySelector(".caption");
     if (cap) cap.remove();
     play.remove();
